@@ -4,7 +4,8 @@ stands in for the `dbt` executable (`FS_DBT_EXECUTABLE`), so callers still run a
 
   DbtServer.start(directory) -> server     server.executable, server.stop()
 
-The server stops by itself when the process that started it dies.
+The server stops by itself when the process that started it dies. If it fails to start, clients
+exit at once with its log instead of waiting out their connect deadline.
 """
 
 from __future__ import annotations
@@ -36,8 +37,9 @@ while True:
         conn.connect({path!r})
         break
     except (FileNotFoundError, ConnectionRefusedError):
-        if time.monotonic() > deadline:
-            sys.exit("dbt server did not start: " + {log!r})
+        if os.path.exists({failed!r}) or time.monotonic() > deadline:
+            with open({log!r}) as log:
+                sys.exit("dbt server did not start: " + {log!r} + "\\n" + log.read()[-3000:])
         time.sleep(0.02)
 socket.send_fds(conn, [struct.pack("!Q", len(request))], [0, 1, 2])
 conn.sendall(request)
@@ -114,11 +116,17 @@ class DbtServer:
     def start(cls, directory: Path) -> DbtServer:
         """`directory` must have a short path: it holds a unix socket (~107 bytes at most)."""
         path, log, client = directory / "s", directory / "server.log", directory / "dbt"
-        client.write_text(CLIENT.format(python=sys.executable, path=str(path), log=str(log)))
+        failed = directory / "failed"
+        client.write_text(
+            CLIENT.format(python=sys.executable, path=str(path), log=str(log), failed=str(failed))
+        )
         client.chmod(0o755)
+        # cwd: importing dbt loads the `.env` it finds from the working directory upwards. The
+        # repo's `.env` holds deployment secrets that tests must not see, and may not be readable.
         with open(log, "w") as out:
             process = subprocess.Popen(
-                [sys.executable, "-m", "flight_scanner.testing.dbt_server", str(path)],
+                [sys.executable, "-m", "flight_scanner.testing.dbt_server", str(path), str(failed)],
+                cwd=directory,
                 stdin=subprocess.DEVNULL,
                 stdout=out,
                 stderr=out,
@@ -131,4 +139,8 @@ class DbtServer:
 
 
 if __name__ == "__main__":
-    serve(sys.argv[1])
+    try:
+        serve(sys.argv[1])
+    except BaseException:
+        Path(sys.argv[2]).touch()
+        raise
