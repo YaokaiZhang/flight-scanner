@@ -4,15 +4,17 @@
     DatabricksLakehouse(FakeDatabricks.HOST, "token", job_id=1, warehouse_id="w",
                         transport=databricks, sleep=lambda s: None)
     databricks.uploaded        # [(export_date, file name)] put on the volume
+    databricks.files           # {volume path: bytes} on the volume now (after pruning)
     databricks.over_quota()    # Free Edition's fair-use quota is spent: runs fail with a quota
     databricks.go_down()       # every request answers 503
     databricks.recover()
 
-It answers the Files API (uploads kept in memory), Jobs API run-now / runs/get and the SQL
-Statement Execution API (`SELECT * FROM <catalog>.gold.<table>`, JSON_ARRAY). run-now runs the
-analytics job the way the workspace would, but on Postgres: the uploaded Parquet files are loaded
-into a scratch database as the silver tables (same names as on verda), then the shared dbt models
-(`LAKEHOUSE_SELECTOR`) are built there at the job's `as_of` and their tables become the gold rows.
+It answers the Files API (uploads, listing and deletes, kept in memory), Jobs API run-now /
+runs/get and the SQL Statement Execution API (`SELECT * FROM <catalog>.gold.<table>`,
+JSON_ARRAY). run-now runs the analytics job the way the workspace would, but on Postgres: the
+uploaded Parquet files are loaded into a scratch database as the silver tables (same names as on
+verda), then the shared dbt models (`LAKEHOUSE_SELECTOR`) are built there at the job's `as_of`
+and their tables become the gold rows.
 The bronze append and COPY INTO are not simulated.
 """
 
@@ -130,6 +132,18 @@ class FakeDatabricks:
         path = unquote(parts.path)
         if method == "PUT" and path.startswith("/api/2.0/fs/directories/"):
             return HttpResponse(204, {}, b"")
+        if method == "GET" and path.startswith("/api/2.0/fs/directories/"):
+            return _json(
+                200, {"contents": self._entries(path.removeprefix("/api/2.0/fs/directories"))}
+            )
+        if method == "DELETE" and path.startswith("/api/2.0/fs/files/"):
+            self.files.pop(path.removeprefix("/api/2.0/fs/files"), None)
+            return HttpResponse(204, {}, b"")
+        if method == "DELETE" and path.startswith("/api/2.0/fs/directories/"):
+            folder = path.removeprefix("/api/2.0/fs/directories")
+            if self._entries(folder):
+                return _json(409, {"error_code": "DIRECTORY_NOT_EMPTY", "message": folder})
+            return HttpResponse(204, {}, b"")
         if method == "PUT" and path.startswith("/api/2.0/fs/files/"):
             volume_path = path.removeprefix("/api/2.0/fs/files")
             self.files[volume_path] = body or b""
@@ -146,6 +160,18 @@ class FakeDatabricks:
         if method == "GET" and path in self.chunks:
             return _json(200, self.chunks[path])
         return _json(404, {"error_code": "ENDPOINT_NOT_FOUND", "message": f"{method} {path}"})
+
+    def _entries(self, directory: str) -> list[dict]:
+        """The Files API listing of `directory`: its files and sub-folders."""
+        names: dict[str, bool] = {}
+        for p in self.files:
+            if p.startswith(directory + "/"):
+                first, *rest = p.removeprefix(directory + "/").split("/")
+                names[first] = names.get(first, False) or bool(rest)
+        return [
+            {"path": f"{directory}/{n}", "name": n, "is_directory": is_dir}
+            for n, is_dir in sorted(names.items())
+        ]
 
     def _run_now(self, request: dict) -> HttpResponse:
         run_id = len(self.runs) + 1

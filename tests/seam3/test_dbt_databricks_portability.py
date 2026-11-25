@@ -14,6 +14,7 @@ import pytest
 import sqlglot
 
 from flight_scanner.lakehouse import EXPORT_TABLES
+from flight_scanner.lakehouse.databricks import RETENTION_DAYS
 from flight_scanner.testing.databricks_compile import compile_for_databricks
 
 REPO = Path(__file__).parents[2]
@@ -63,3 +64,15 @@ def test_the_medallion_sql_loads_every_exported_table_into_silver():
         table = relation.split(".")[1]
         assert f"PATTERN = '*/{relation}.parquet'" in sql
         assert f"CREATE OR REPLACE TABLE silver.{table} AS" in sql
+
+
+def test_bronze_keeps_the_same_window_as_the_exports_volume():
+    sql = (REPO / "databricks" / "sql" / "medallion.sql").read_text()
+    for relation in EXPORT_TABLES:
+        table = relation.split(".")[1]
+        assert (
+            f"DELETE FROM bronze.{table}\n"
+            f"WHERE _export_date <= date_sub((SELECT max(_export_date) FROM bronze.{table}), "
+            f"{RETENTION_DAYS});"
+        ) in sql
+        assert f"VACUUM bronze.{table};" in sql

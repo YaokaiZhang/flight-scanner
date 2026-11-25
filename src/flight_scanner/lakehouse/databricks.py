@@ -7,7 +7,10 @@ One `run(export)`:
      (COPY INTO from the volume) -> silver (latest export) -> gold (the shared dbt models,
      `dbt build --select baseline_observations baselines backtest_deals`); see databricks/;
   3. polls the run until it terminates;
-  4. reads the gold tables through a SQL warehouse (SQL Statement Execution API, JSON_ARRAY).
+  4. reads the gold tables through a SQL warehouse (SQL Statement Execution API, JSON_ARRAY);
+  5. deletes export folders RETENTION_DAYS or more older than this export (Files API). The
+     job keeps bronze to the same window (databricks/sql/medallion.sql). Best effort: a
+     failed prune is logged, never fails a run, and the next run tries again.
 
 Errors: HTTP 429 or any answer mentioning a quota -> LakehouseUnavailable("over_quota");
 network errors, 5xx (after retries) and a run that does not finish in time ->
@@ -18,10 +21,11 @@ The token goes only into the Authorization header.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from urllib.parse import quote
@@ -34,6 +38,13 @@ from flight_scanner.lakehouse.base import (
     LakehouseUnavailable,
 )
 from flight_scanner.sources.polite_http import HttpResponse, Transport, urllib_transport
+
+log = logging.getLogger(__name__)
+
+# Export dates kept on the volume and in bronze: nothing reads older snapshots (silver takes
+# the newest; each staging snapshot holds the whole history), and a week covers a reprocess of
+# landing that went wrong. medallion.sql uses the same number (a test checks it).
+RETENTION_DAYS = 7
 
 TERMINAL = {"TERMINATED", "SKIPPED", "INTERNAL_ERROR"}
 _QUOTA = re.compile(r"quota|resource_exhausted|rate limit", re.IGNORECASE)
@@ -121,7 +132,39 @@ class DatabricksLakehouse:
         run_id = str(started["run_id"])
         self._wait(run_id)
         gold = {t: self._select(f"SELECT * FROM {self.catalog}.gold.{t}") for t in GOLD_TABLES}
+        try:
+            self._prune_exports(export.export_date)
+        except Exception:  # retention must never cost a published run
+            log.warning("pruning old export folders failed; the next run retries", exc_info=True)
         return LakehouseResult(remote_run_id=run_id, gold=gold)
+
+    def _prune_exports(self, export_date: date) -> list[str]:
+        """Delete the export folders dated RETENTION_DAYS or more before `export_date`."""
+        oldest_kept = export_date - timedelta(days=RETENTION_DAYS - 1)
+        pruned = []
+        for folder in self._list(self.volume):
+            try:
+                day = date.fromisoformat(folder["name"])
+            except (KeyError, ValueError):
+                continue  # not an export folder
+            if not folder.get("is_directory") or day >= oldest_kept:
+                continue
+            path = f"{self.volume}/{folder['name']}"
+            for f in self._list(path):
+                self._call("DELETE", f"/api/2.0/fs/files{quote(path)}/{quote(f['name'])}")
+            self._call("DELETE", f"/api/2.0/fs/directories{quote(path)}")
+            pruned.append(folder["name"])
+        return pruned
+
+    def _list(self, path: str) -> list[dict[str, Any]]:
+        entries, token = [], None
+        while True:
+            query = f"?page_token={quote(token)}" if token else ""
+            page = self._json("GET", f"/api/2.0/fs/directories{quote(path)}{query}")
+            entries += page.get("contents", [])
+            token = page.get("next_page_token")
+            if not token:
+                return entries
 
     def _wait(self, run_id: str) -> None:
         deadline = self.monotonic() + self.run_timeout_seconds

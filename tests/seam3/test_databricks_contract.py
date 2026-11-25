@@ -114,6 +114,7 @@ def happy_script():
         terminated(),
         statement([ROW]),  # gold.baselines
         statement([], columns=[("deal_id", "LONG")]),  # gold.backtest_deals
+        ok({"contents": []}),  # the exports volume: nothing old to prune
     ]
 
 
@@ -136,7 +137,7 @@ def test_a_run_uploads_the_export_runs_the_job_and_reads_gold_back(export):
         "job_parameters": {"as_of": "2026-11-11T03:00:00+00:00", "export_date": "2026-11-11"},
     }
     assert calls[4:6] == [("GET", "/api/2.2/jobs/runs/get?run_id=77")] * 2
-    selects = [json.loads(c[3]) for c in transport.calls[6:]]
+    selects = [json.loads(c[3]) for c in transport.calls[6:8]]
     assert [s["statement"] for s in selects] == [
         "SELECT * FROM flight_scanner.gold.baselines",
         "SELECT * FROM flight_scanner.gold.backtest_deals",
@@ -144,6 +145,7 @@ def test_a_run_uploads_the_export_runs_the_job_and_reads_gold_back(export):
     assert {(s["warehouse_id"], s["format"], s["disposition"]) for s in selects} == {
         ("wh-1", "JSON_ARRAY", "INLINE")
     }
+    assert calls[8:] == [("GET", "/api/2.0/fs/directories/Volumes/flight_scanner/bronze/exports")]
     assert result.remote_run_id == "77"
     assert result.gold == {
         "baselines": [
@@ -178,6 +180,7 @@ def test_result_chunks_are_followed_and_pending_statements_polled(export):
         statement([ROW], next_link=link),
         ok({"chunk_index": 1, "data_array": [[*ROW[:2], "120.50", "3", None]]}),
         statement([], columns=[("deal_id", "LONG")]),
+        ok({"contents": []}),
     ]
     transport = ScriptedTransport(*script)
 
@@ -190,6 +193,43 @@ def test_result_chunks_are_followed_and_pending_statements_polled(export):
         Decimal("120.50"),
     ]
     assert result.gold["baselines"][1]["computed_at"] is None
+
+
+def folder(name: str, is_directory: bool = True) -> dict:
+    path = f"/Volumes/flight_scanner/bronze/exports/{name}"
+    return {"path": path, "name": name, "is_directory": is_directory}
+
+
+def test_export_folders_older_than_a_week_are_deleted_after_a_run(export):
+    volume = "/Volumes/flight_scanner/bronze/exports"
+    script = happy_script()[:-1] + [
+        ok({"contents": [folder("2026-11-04"), folder("2026-11-05")], "next_page_token": "p2"}),
+        ok({"contents": [folder("2026-11-11"), folder("README.txt", is_directory=False)]}),
+        ok({"contents": [folder("2026-11-04/a.parquet", False) | {"name": "a.parquet"}]}),
+        no_content(),  # the file
+        no_content(),  # the folder
+    ]
+    transport = ScriptedTransport(*script)
+
+    lakehouse(transport).run(export)  # the export is dated 2026-11-11
+
+    calls = [(m, u.removeprefix(HOST)) for m, u, *_ in transport.calls][8:]
+    assert calls == [
+        ("GET", f"/api/2.0/fs/directories{volume}"),
+        ("GET", f"/api/2.0/fs/directories{volume}?page_token=p2"),
+        ("GET", f"/api/2.0/fs/directories{volume}/2026-11-04"),
+        ("DELETE", f"/api/2.0/fs/files{volume}/2026-11-04/a.parquet"),
+        ("DELETE", f"/api/2.0/fs/directories{volume}/2026-11-04"),
+    ]  # 2026-11-05 to 2026-11-11 are the seven days kept
+
+
+def test_a_failed_prune_never_costs_the_run(export):
+    script = happy_script()[:-1] + [ok({"error_code": "PERMISSION_DENIED"}, status=403)]
+
+    result = lakehouse(transport=ScriptedTransport(*script)).run(export)
+
+    assert result.remote_run_id == "77"
+    assert result.gold["baselines"]
 
 
 def test_http_429_means_over_quota(export):

@@ -1,8 +1,8 @@
 -- Bronze and silver (ADR-0003), run by the analytics job before the dbt (gold) task.
 -- Parameter :catalog (default flight_scanner). The daily export lands on the volume as
 --   /Volumes/<catalog>/bronze/exports/<export_date>/<schema>.<table>.parquet
--- bronze.<table>: every export ever loaded (append-only; COPY INTO skips files already loaded),
---                 plus _export_date (from the folder) and _ingested_at.
+-- bronze.<table>: the exports of the last 7 days (COPY INTO skips files already loaded; see
+--                 Retention at the end), plus _export_date (from the folder) and _ingested_at.
 -- silver.<table>: the latest export of each table (a full snapshot), named as the dbt models
 --                 and sources expect them on Databricks (generate_schema_name, sources.yml).
 -- COPY INTO needs a literal path: with a catalog other than flight_scanner, edit the
@@ -175,3 +175,39 @@ COPY_OPTIONS ('mergeSchema' = 'true');
 CREATE OR REPLACE TABLE silver.airports AS
 SELECT * EXCEPT (_export_date, _ingested_at) FROM bronze.airports
 WHERE _export_date = (SELECT max(_export_date) FROM bronze.airports);
+
+-- Retention: bronze keeps the export dates of the last 7 days, the same window the verda job
+-- keeps on the exports volume (lakehouse/databricks.py RETENTION_DAYS). Nothing reads older
+-- snapshots: silver takes the newest, and each staging snapshot holds the whole history.
+-- Counted back from the newest export, not from today, so a paused pipeline never empties
+-- bronze. VACUUM frees the deleted files once Delta's 7-day default retention has passed.
+DELETE FROM bronze.stg_leg_prices
+WHERE _export_date <= date_sub((SELECT max(_export_date) FROM bronze.stg_leg_prices), 7);
+DELETE FROM bronze.stg_round_trip_prices
+WHERE _export_date <= date_sub((SELECT max(_export_date) FROM bronze.stg_round_trip_prices), 7);
+DELETE FROM bronze.stg_price_insights
+WHERE _export_date <= date_sub((SELECT max(_export_date) FROM bronze.stg_price_insights), 7);
+DELETE FROM bronze.leg_price_history
+WHERE _export_date <= date_sub((SELECT max(_export_date) FROM bronze.leg_price_history), 7);
+DELETE FROM bronze.round_trip_price_history
+WHERE _export_date <= date_sub((SELECT max(_export_date) FROM bronze.round_trip_price_history), 7);
+DELETE FROM bronze.watch_slots
+WHERE _export_date <= date_sub((SELECT max(_export_date) FROM bronze.watch_slots), 7);
+DELETE FROM bronze.quality_gates
+WHERE _export_date <= date_sub((SELECT max(_export_date) FROM bronze.quality_gates), 7);
+DELETE FROM bronze.deals
+WHERE _export_date <= date_sub((SELECT max(_export_date) FROM bronze.deals), 7);
+DELETE FROM bronze.alerts
+WHERE _export_date <= date_sub((SELECT max(_export_date) FROM bronze.alerts), 7);
+DELETE FROM bronze.airports
+WHERE _export_date <= date_sub((SELECT max(_export_date) FROM bronze.airports), 7);
+VACUUM bronze.stg_leg_prices;
+VACUUM bronze.stg_round_trip_prices;
+VACUUM bronze.stg_price_insights;
+VACUUM bronze.leg_price_history;
+VACUUM bronze.round_trip_price_history;
+VACUUM bronze.watch_slots;
+VACUUM bronze.quality_gates;
+VACUUM bronze.deals;
+VACUUM bronze.alerts;
+VACUUM bronze.airports;
