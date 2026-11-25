@@ -359,11 +359,7 @@ def build_definitions(runtime: Runtime) -> dg.Definitions:
             *_lakehouse_retry_sensors(runtime, lakehouse_job),
         ],
         schedules=[
-            dg.ScheduleDefinition(
-                job=scan_job,
-                cron_schedule="*/30 * * * *",
-                default_status=dg.DefaultScheduleStatus.RUNNING,
-            ),
+            scan_schedule(scan_job),
             dg.ScheduleDefinition(
                 job=lakehouse_job,
                 cron_schedule="15 4 * * *",
@@ -380,6 +376,32 @@ def build_definitions(runtime: Runtime) -> dg.Definitions:
             ),
         },
     )
+
+
+# a scan waiting for the slot, as opposed to one already running
+_WAITING = [
+    dg.DagsterRunStatus.QUEUED,
+    dg.DagsterRunStatus.NOT_STARTED,
+    dg.DagsterRunStatus.STARTING,
+]
+
+
+def scan_schedule(job) -> dg.ScheduleDefinition:
+    """A scan every 30 min, but at most one waiting behind the running one. A scan that outlives
+    its half hour would otherwise queue another every tick, and the queue would never drain."""
+
+    @dg.schedule(
+        job=job, cron_schedule="*/30 * * * *", default_status=dg.DefaultScheduleStatus.RUNNING
+    )
+    def scan_schedule(context: dg.ScheduleEvaluationContext):
+        waiting = context.instance.get_runs(
+            dg.RunsFilter(job_name=job.name, statuses=_WAITING), limit=1
+        )
+        if waiting:
+            return dg.SkipReason("a scan is already waiting for the run slot")
+        return dg.RunRequest()
+
+    return scan_schedule
 
 
 def _feedback_sensors(runtime: Runtime) -> list[dg.SensorDefinition]:
