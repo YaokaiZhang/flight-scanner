@@ -2,6 +2,10 @@
 
 Each relation is one full snapshot file named `<schema>.<table>.parquet`. Column types follow
 Postgres (`information_schema`): unconstrained numerics become decimal(38, 9).
+
+Rows stream through a server-side cursor, BATCH_ROWS at a time, and each batch is written as one
+Parquet row group: memory follows the batch size, not the table size. (Fetching whole tables
+swapped the 4 GB VM for two hours at 5M rows.)
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ from pathlib import Path
 import psycopg
 import pyarrow as pa
 import pyarrow.parquet as pq
+from psycopg.rows import tuple_row
 
 from flight_scanner.lakehouse.base import Export, ExportedTable
 
@@ -34,6 +39,11 @@ EXPORT_TABLES = (
 )
 
 _FREE_NUMERIC = (38, 9)
+
+# Rows per batch, and so per row group: a few hundred MB of Python objects at most, and about 20
+# row groups for the largest table. Smaller batches cost compression (one dictionary per row
+# group per column); larger ones cost memory.
+BATCH_ROWS = 250_000
 
 
 def _arrow_type(data_type: str, precision: int | None, scale: int | None) -> pa.DataType:
@@ -71,7 +81,9 @@ def _value(v, t: pa.DataType):
     return v
 
 
-def export_table(conn: psycopg.Connection, relation: str, directory: Path) -> ExportedTable:
+def export_table(
+    conn: psycopg.Connection, relation: str, directory: Path, batch_rows: int = BATCH_ROWS
+) -> ExportedTable:
     schema, table = relation.split(".")
     columns = conn.execute(
         """SELECT column_name, data_type, numeric_precision, numeric_scale
@@ -89,11 +101,22 @@ def export_table(conn: psycopg.Connection, relation: str, directory: Path) -> Ex
         for c in columns
     ]
     names = ", ".join(f'"{c["column_name"]}"' for c in columns)
-    rows = conn.execute(f'SELECT {names} FROM "{schema}"."{table}"').fetchall()
-    arrays = [pa.array([_value(r[f.name], f.type) for r in rows], type=f.type) for f in fields]
+    arrow_schema = pa.schema(fields)
     path = directory / f"{relation}.parquet"
-    pq.write_table(pa.Table.from_arrays(arrays, schema=pa.schema(fields)), path)
-    return ExportedTable(relation=relation, path=path, rows=len(rows))
+    rows = 0
+    with (
+        conn.cursor(name=f"export_{schema}_{table}", row_factory=tuple_row) as cur,
+        pq.ParquetWriter(path, arrow_schema) as writer,
+    ):
+        cur.execute(f'SELECT {names} FROM "{schema}"."{table}"')
+        while batch := cur.fetchmany(batch_rows):
+            arrays = [
+                pa.array([_value(r[i], f.type) for r in batch], type=f.type)
+                for i, f in enumerate(fields)
+            ]
+            writer.write_table(pa.Table.from_arrays(arrays, schema=arrow_schema))
+            rows += len(batch)
+    return ExportedTable(relation=relation, path=path, rows=rows)
 
 
 def export_parquet(
