@@ -210,11 +210,13 @@ def lakehouse_asset(runtime: dg.ResourceParam[Runtime]):
     """Daily (ADR-0003): export history and staging as Parquet to the lakehouse (Databricks),
     which rebuilds Baselines and the backtest with the shared dbt models; its Baselines are
     written back as new versions. Never on the alerting path: an unavailable or over-quota
-    lakehouse is recorded and detection keeps the last published Baselines."""
+    lakehouse is recorded, reported to the owner, and detection keeps the last published
+    Baselines."""
     if runtime.lakehouse is None:
         return dg.MaterializeResult(metadata={"status": "off"})
     with connect(runtime.db, autocommit=True) as conn:
         run = run_daily(conn, runtime.lakehouse, runtime.work_dir, runtime.clock.now())
+        pipeline_alerts.lakehouse_refused(conn, runtime.notifiers, run, runtime.clock.now())
     return dg.MaterializeResult(
         metadata={
             "engine": run.engine,

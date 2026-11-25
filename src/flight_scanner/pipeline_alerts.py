@@ -4,6 +4,7 @@
   stall_changed(conn, notifiers, previous, stalled, now)  when the set of stalled sources changes
   lakehouse_changed(conn, notifiers, was_stale, since, latest, now)   when the lakehouse
                                                          stops or resumes publishing
+  lakehouse_refused(conn, notifiers, run, now)            each attempt Databricks turns away
   retry_undelivered(conn, notifiers, now)                 resend what a channel could not take
 
 A channel that cannot be reached is logged and never raises: these run in Dagster sensors, which
@@ -160,3 +161,21 @@ def lakehouse_changed(
         )
     elif since is None and was_stale:
         _send(conn, notifiers, "Flight Scanner: the lakehouse published again.", now)
+
+
+def lakehouse_refused(
+    conn: psycopg.Connection, notifiers: Sequence[Notifier], run: LakehouseRun, now: datetime
+) -> bool:
+    """Report an attempt the engine turned away (unavailable, over quota); True if reported. The
+    run still succeeds, so the failure alert never sees it; a run that failed outright does."""
+    if run.status not in ("unavailable", "over_quota"):
+        return False
+    _send(
+        conn,
+        notifiers,
+        f"Flight Scanner: Databricks turned the lakehouse run away ({run.status}). "
+        f"Detection keeps the older Baselines; the retry sensor tries again later. "
+        f"{(run.detail or 'no detail')[:300]}",
+        now,
+    )
+    return True

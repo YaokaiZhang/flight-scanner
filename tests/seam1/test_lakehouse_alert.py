@@ -1,6 +1,7 @@
 """Seam 1: the owner hears when the lakehouse has published nothing for a day and a half, whatever
 the reason (quota, outage, network), once, and again when it publishes. A day the engine turns
-away is recorded as a successful Dagster run, so the failure alert never sees it."""
+away is recorded as a successful Dagster run, so the failure alert never sees it. Each attempt
+Databricks turns away is also reported as it happens."""
 
 from datetime import UTC, datetime, timedelta
 
@@ -82,3 +83,23 @@ def test_the_alert_runs_by_default_and_only_with_a_lakehouse(db, tmp_path, dbt_p
 
     off = PipelineHarness(db, tmp_path / "off", start=MORNING, dbt_parse_dir=dbt_parse_dir)
     assert "lakehouse_stale_alert" not in [s.name for s in build_definitions(off.runtime).sensors]
+
+
+def test_each_attempt_databricks_turns_away_is_reported_with_its_reason(pipeline):
+    pipeline.run()  # a full scan: dbt built, so there is something to export
+    databricks = pipeline.use_databricks()
+    databricks.go_down()
+    assert pipeline.run_lakehouse().status == "unavailable"
+    assert len(pipeline.notifier.ops) == 1
+    assert "Databricks turned the lakehouse run away (unavailable)" in pipeline.notifier.ops[0]
+
+    databricks.over_quota()
+    pipeline.clock.advance(hours=2)
+    assert pipeline.run_lakehouse().status == "over_quota"
+    assert len(pipeline.notifier.ops) == 2 and "(over_quota)" in pipeline.notifier.ops[1]
+
+
+def test_a_published_run_sends_nothing(pipeline):
+    pipeline.run()
+    assert pipeline.run_lakehouse().status == "published"
+    assert pipeline.notifier.ops == []
