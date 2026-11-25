@@ -34,6 +34,9 @@ from datetime import UTC, datetime, timedelta
 import psycopg
 
 NORMAL_WINDOW = timedelta(days=7)
+# an origin whose latest scan is older than this is not checked: it is no longer "normally"
+# scanned, and reading all history each scan made the check slower every day
+ZERO_ROWS_HORIZON = 2 * NORMAL_WINDOW
 TYPICAL_ROWS = 5  # in live scans, origins with a median below 5 prices go empty now and then
 PRICE_JUMP = 0.4  # median ratio below 0.6 or above 1 / 0.6
 JUMP_WINDOW = timedelta(days=7)
@@ -75,7 +78,7 @@ def _zero_rows(conn: psycopg.Connection, sources: list[str], now: datetime) -> l
                SELECT t.source, t.origin, p.planned_at, sum(t.rows) AS landed
                FROM app.scan_tasks t JOIN app.scan_plans p ON p.id = t.plan_id
                WHERE t.status = 'scanned' AND t.rows IS NOT NULL AND t.source = ANY(%(sources)s)
-                 AND p.planned_at <= %(now)s
+                 AND t.finished_at > %(horizon)s AND p.planned_at <= %(now)s
                GROUP BY t.source, t.origin, p.planned_at),
            latest AS (
                SELECT DISTINCT ON (source, origin) source, origin, planned_at, landed
@@ -92,7 +95,13 @@ def _zero_rows(conn: psycopg.Connection, sources: list[str], now: datetime) -> l
            GROUP BY l.source, l.origin, l.planned_at
            HAVING percentile_cont(0.5) WITHIN GROUP (ORDER BY s.landed) >= %(typical)s
            ORDER BY l.source, l.origin""",
-        {"sources": sources, "now": now, "window": NORMAL_WINDOW, "typical": TYPICAL_ROWS},
+        {
+            "sources": sources,
+            "now": now,
+            "horizon": now - ZERO_ROWS_HORIZON,
+            "window": NORMAL_WINDOW,
+            "typical": TYPICAL_ROWS,
+        },
     ).fetchall()
     return [
         Gate(
@@ -111,11 +120,14 @@ def _zero_rows(conn: psycopg.Connection, sources: list[str], now: datetime) -> l
 def _price_jump(conn: psycopg.Connection, sources: list[str], now: datetime) -> list[Gate]:
     rows = conn.execute(
         """WITH last_scan AS (
-               SELECT t.source, max(p.planned_at) AS since
-               FROM app.scan_tasks t JOIN app.scan_plans p ON p.id = t.plan_id
-               WHERE t.status = 'scanned' AND t.source = ANY(%(sources)s)
-                 AND p.planned_at <= %(now)s
-               GROUP BY t.source),
+               SELECT s.source, l.since
+               FROM unnest(CAST(%(sources)s AS text[])) AS s(source)
+               CROSS JOIN LATERAL (
+                   SELECT p.planned_at AS since
+                   FROM app.scan_tasks t JOIN app.scan_plans p ON p.id = t.plan_id
+                   WHERE t.source = s.source AND t.status = 'scanned'
+                     AND t.finished_at IS NOT NULL AND p.planned_at <= %(now)s
+                   ORDER BY t.finished_at DESC LIMIT 1) l),
            obs AS (
                SELECT o.source, o.origin, o.destination, o.departure_date,
                       CAST(NULL AS date) AS return_date, o.currency,
@@ -166,13 +178,14 @@ def _price_jump(conn: psycopg.Connection, sources: list[str], now: datetime) -> 
 
 def _stale_data(conn: psycopg.Connection, sources: list[str], now: datetime) -> list[Gate]:
     rows = conn.execute(
-        """SELECT source, max(observed_at) AS newest FROM (
-               SELECT source, observed_at FROM landing.leg_prices
-               WHERE source = ANY(%(sources)s) AND observed_at <= %(now)s
-               UNION ALL
-               SELECT source, observed_at FROM landing.round_trip_prices
-               WHERE source = ANY(%(sources)s) AND observed_at <= %(now)s) o
-           GROUP BY source ORDER BY source""",
+        """SELECT source, newest FROM (
+               SELECT s.source, greatest(
+                   (SELECT max(observed_at) FROM landing.leg_prices
+                    WHERE source = s.source AND observed_at <= %(now)s),
+                   (SELECT max(observed_at) FROM landing.round_trip_prices
+                    WHERE source = s.source AND observed_at <= %(now)s)) AS newest
+               FROM unnest(CAST(%(sources)s AS text[])) AS s(source)) o
+           WHERE newest IS NOT NULL ORDER BY source""",
         {"sources": sources, "now": now},
     ).fetchall()
     return [

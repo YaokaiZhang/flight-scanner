@@ -55,6 +55,9 @@ WEIGHTS = {"proximity": 0.3, "volatility": 0.2, "deal": 0.3, "staleness": 0.2}
 NEUTRAL_DEAL = 0.5
 VOLATILITY_WINDOW = timedelta(days=7)
 STALE_AFTER = timedelta(hours=24)
+# how far back the last scan of a task is looked up: staleness is 1 past STALE_AFTER, so it
+# must cover STALE_AFTER and every source's rescan_after
+LAST_SCAN_HORIZON = 2 * STALE_AFTER
 KEEP_PLANS_FOR = timedelta(days=30)
 
 RouteMonth = tuple[str, str, date]  # (origin, destination airport, first day of month)
@@ -273,11 +276,14 @@ def _volatility(conn: psycopg.Connection, now: datetime) -> dict[RouteMonth, flo
     return {(r["origin"], r["destination"], r["month"]): float(r["spread"] or 0) for r in rows}
 
 
-def _last_scans(conn: psycopg.Connection) -> dict[tuple, datetime]:
+def _last_scans(conn: psycopg.Connection, now: datetime) -> dict[tuple, datetime]:
+    """The latest scan of each task within LAST_SCAN_HORIZON; older ones decide nothing."""
     rows = conn.execute(
         """SELECT t.source, t.origin, t.destination, t.month, max(p.planned_at) AS at
            FROM app.scan_tasks t JOIN app.scan_plans p ON p.id = t.plan_id
-           WHERE t.status = 'scanned' GROUP BY t.source, t.origin, t.destination, t.month"""
+           WHERE t.status = 'scanned' AND t.finished_at >= %s
+           GROUP BY t.source, t.origin, t.destination, t.month""",
+        (now - LAST_SCAN_HORIZON,),
     )
     return {(r["source"], r["origin"], r["destination"], r["month"]): r["at"] for r in rows}
 
@@ -301,7 +307,7 @@ class Signals:
 
     @classmethod
     def load(cls, conn: psycopg.Connection, now: datetime) -> Signals:
-        return cls(_volatility(conn, now), _deal_gaps(conn, now), _last_scans(conn))
+        return cls(_volatility(conn, now), _deal_gaps(conn, now), _last_scans(conn, now))
 
 
 # --- ranking and scheduling ----------------------------------------------------------------------
