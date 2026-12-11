@@ -12,6 +12,16 @@ just fire when a fare drops under a fixed number.
 https://github.com/user-attachments/assets/d684eaf4-2547-41fe-8dd7-73c0410162aa
 
 
+## Scope
+
+The core is a Docker Compose stack on one host: scans, dbt Baselines, Deal detection, Alerts
+and a backtest. That is what runs in production. Everything else is optional and off by
+default. I built those parts to learn the tools, not because a price alert needs them:
+
+- Kubernetes deployments (OpenShift, and AKS with Terraform) and an Apptainer mode
+- A Databricks copy of the analytics layer
+- Two Claude features: a "why is this cheap?" line on Deals and a chat assistant for Watches
+
 ## How it works
 
 ```
@@ -41,8 +51,24 @@ sources ──► landing (raw payloads + parsed rows) ──► dbt: staging �
   nothing for 2 hours, which also catches a stuck queue. Both sensors need the Dagster daemon.
 - Architecture decisions are in [docs/adr/](docs/adr/): Round trips composed from Leg prices,
   free cached-first sources with budgeted Verification, the operational loop on one server
-  with the analytical layer on Databricks, and the optional Kubernetes deployments (Azure, then
-  OpenShift).
+  with an optional Databricks copy of the analytics, and the Kubernetes deployments (learning
+  exercises).
+
+## Results so far
+
+From Oct 27 to Dec 10, 2026, on one server with 2 Watches: about 3.7 million round-trip price
+rows collected and 146 Deals alerted. The backtest judges a Deal a **real dip** if a later
+price for the same trip climbed at least halfway back to the Baseline. **68 of 103 judged
+Deals were real dips (66%)**; 35 stayed low.
+
+| Trip | Deal | Baseline | Highest later | Outcome |
+| --- | --- | --- | --- | --- |
+| HEL–BGY, Nov 18–21 | €100 | €249 | €294 | real dip |
+| HEL–ALC, Dec 14–16 | €129 | €316 | €259 | real dip |
+| TLL–VCE, Dec 13–17 | €95 | €136 | €95 | stayed low |
+
+Treat 66% as a first check. The sample is small and almost all from one Watch, and the label
+is lenient: fares rise towards departure anyway, so some real dips are just that.
 
 ## Quick start
 
@@ -61,7 +87,6 @@ daemon, and the UI, then waits until each one answers:
 | `scripts/start.sh status` | Show what is running |
 | `scripts/start.sh logs [service]` | Follow a service's log (`api`, `dagster-webserver`, `dagster-daemon`, `web`, `postgres`) |
 | `scripts/start.sh down` | Stop everything (data is kept) |
-| `scripts/start.sh deploy-databricks` | Redeploy the Databricks bundle now (see below) |
 
 | Service | URL |
 | --- | --- |
@@ -98,33 +123,12 @@ This is for a laptop or a shared login node. It needs PostgreSQL 16 (`initdb`, `
   shared host where the defaults are taken. Note that other users on the same host can reach
   127.0.0.1 ports, and the API has no login.
 
-### Apptainer mode (no Docker, no conda)
+### Other ways to run it (learning exercises)
 
-On a host with Apptainer but without Docker, [`scripts/apptainer.sh`](scripts/apptainer.sh)
-runs local mode inside one Apptainer instance. The image
-([docker/flight-scanner.def](docker/flight-scanner.def)) brings PostgreSQL 16, Python 3.12 with uv
-and Node 22; it is built with `--fakeroot` on first start.
-
-| Command | What it does |
-| --- | --- |
-| `scripts/apptainer.sh` or `start` | Build the image if missing, start the instance and the stack |
-| `scripts/apptainer.sh restart` | Shut down, then start |
-| `scripts/apptainer.sh shutdown` | Stop the services (Postgres cleanly), then the instance |
-| `scripts/apptainer.sh status` / `logs [service]` / `scan` / `deploy-databricks` | As for `start.sh`, inside the instance |
-| `scripts/apptainer.sh build` | Rebuild the image |
-
-State, ports and `.env` work as in local mode. The image goes to `FS_SIF` (default
-`$FS_STATE_DIR/flight-scanner.sif`), the instance is named `FS_INSTANCE` (default `flight-scanner`)
-and the container's venv is `$FS_STATE_DIR/venv`, apart from any host `.venv`.
-
-### Kubernetes (OpenShift or Azure)
-
-The same Kubernetes manifests (`infra/k8s`) run the stack on a cluster:
-
-- **OpenShift with a managed PostgreSQL**: no infrastructure to provision, images built by GitHub
-  Actions. Follow [infra/openshift.md](infra/openshift.md).
-- **Azure Kubernetes Service**, with Terraform for the infrastructure and Azure Monitor alerts.
-  Follow [infra/README.md](infra/README.md).
+- **Apptainer**, for a host without Docker: see [docs/apptainer.md](docs/apptainer.md).
+- **Kubernetes**, from the same manifests (`infra/k8s`): OpenShift with a managed PostgreSQL
+  ([infra/openshift.md](infra/openshift.md)), or AKS with Terraform
+  ([infra/README.md](infra/README.md), not applied; see ADR 0004).
 
 ### Trying it without API keys
 
@@ -159,14 +163,7 @@ terms forbid automated access, so read the note in `.env.example` before turning
 site turns an adapter away, it disables itself and shows under `GET /sources/blocked`. Re-enable
 it with `python -m flight_scanner unblock ryanair` (or `wizz`).
 
-The Databricks analytical layer needs a one-time setup, described in
-[databricks/README.md](databricks/README.md).
-After that, with `FS_LAKEHOUSE=databricks`, `scripts/start.sh up` redeploys the bundle by itself
-whenever `dbt/` or `databricks/` changed since the last deploy, before starting the services.
-It uses the `databricks` CLI on `PATH`, or downloads the latest release into
-`$FS_STATE_DIR/bin` the first time. It fills an empty `FS_DATABRICKS_JOB_ID` in `.env` with the
-deployed job's id. A failed deploy only prints a warning, with the log in
-`$FS_STATE_DIR/logs/databricks-deploy.log`, and the next `up` tries again.
+The optional Databricks layer needs a one-time setup: see [databricks/README.md](databricks/README.md).
 
 ## One-off commands
 

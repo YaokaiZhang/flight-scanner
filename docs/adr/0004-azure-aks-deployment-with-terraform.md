@@ -1,6 +1,8 @@
 # Optional Azure deployment: AKS provisioned with Terraform, monitored with Azure Monitor
 
-The operational stack can also run on Azure Kubernetes Service, next to the verda Compose deployment rather than replacing it. Terraform (`infra/terraform`) provisions the cloud resources: a resource group, a container registry, a one-node AKS cluster, Log Analytics with Container Insights, alerts and a budget. Kustomize manifests (`infra/k8s`) describe the app, and `infra/deploy.sh` builds the images in Azure and applies them. Terraform owns the cloud, kubectl owns the cluster, so app deploys never go through a Terraform plan. This builds Terraform, Kubernetes and Azure skills, which are in demand in the Nordic data-engineering market, at roughly €95–110 a month instead of a free host.
+**Status:** superseded by [ADR 0005](0005-openshift-with-managed-postgres.md). At this cost the cloud credit would run out within the first month, so the Terraform stays in the repository, validated in CI, but is not applied.
+
+The operational stack can also run on Azure Kubernetes Service, next to the verda Compose deployment rather than replacing it. Terraform (`infra/terraform`) provisions the cloud resources: a resource group, a container registry, a one-node AKS cluster, Log Analytics with Container Insights, alerts and a budget. Kustomize manifests (`infra/k8s`) describe the app, and `infra/deploy.sh` builds the images in Azure and applies them. Terraform owns the cloud, kubectl owns the cluster, so app deploys never go through a Terraform plan. The project does not need this: it runs in production on one host with Docker Compose, and that stays the supported path. This deployment is a learning exercise. I wanted hands-on practice with Terraform, Kubernetes and Azure Monitor on a real workload instead of a tutorial, and accepted roughly €95–110 a month for it, where a free host would do.
 
 ## Considered options
 

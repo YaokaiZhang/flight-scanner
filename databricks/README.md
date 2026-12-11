@@ -40,6 +40,8 @@ recomputes every scan. If Databricks is down or over its fair-use quota, the run
    `FS_DATABRICKS_JOB_ID`. `scripts/start.sh deploy-databricks` forces a deploy. By hand: install
    the CLI, then from this folder `databricks bundle deploy -t free --var warehouse_id=<id>`,
    and note the job id (Jobs & Pipelines -> flight-scanner-analytics -> Job details).
+   A failed automatic deploy only prints a warning (log in
+   `$FS_STATE_DIR/logs/databricks-deploy.log`), and the next `up` tries again.
 5. **Token.** Settings -> Developer -> Access tokens -> Generate new token (give it a lifetime
    and renew it before it expires). It needs to write the volume, run the job and use the
    warehouse; the token of the workspace owner can.
