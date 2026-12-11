@@ -1,8 +1,12 @@
-"""Backtest summary per Watch: were its Deals real dips, how often it alerts, what the owner said.
+"""Backtest summary per Watch: were its Deals good buys, how often it alerts, what the owner said.
 
-Reads `marts.backtest_deals` (dbt: each past Deal's outcome from later prices) and joins the
-live Alert and 👍/👎 tables, so a rating given a minute ago already counts.
+Reads `marts.backtest_deals` (dbt: each past Deal's buy_outcome and outcome from later prices)
+and joins the live Alert and 👍/👎 tables, so a rating given a minute ago already counts.
 
+- good_buy_rate    good buys / (good buys + waiting paid off + no gain); null until one exists
+- median_saved_eur_per_adult / median_regret_eur_per_adult
+                   medians over those judged Deals of the median later price minus the Deal price,
+                   and of how much cheaper it later got (0 if never)
 - precision        real dips / (real dips + stayed low); null until one of those exists
 - alerts_per_week  Alert rounds sent (a round on several channels counts once) per week since the
                    Watch was created (at least one week)
@@ -24,6 +28,15 @@ from flight_scanner import feedback
 BACKTEST = "marts.backtest_deals"
 Outcome = Literal["real_dip", "stayed_low", "pending", "inconclusive", "unjudged"]
 OUTCOMES: tuple[Outcome, ...] = ("real_dip", "stayed_low", "pending", "inconclusive", "unjudged")
+BuyOutcome = Literal["good_buy", "waiting_paid_off", "no_gain", "pending", "inconclusive"]
+BUY_OUTCOMES: tuple[BuyOutcome, ...] = (
+    "good_buy",
+    "waiting_paid_off",
+    "no_gain",
+    "pending",
+    "inconclusive",
+)
+JUDGED_BUYS = ("good_buy", "waiting_paid_off", "no_gain")
 # lower bounds (inclusive) of the % below Baseline buckets; the last is open-ended
 PCT_BUCKETS = (0, 20, 30, 40, 50)
 
@@ -42,6 +55,12 @@ class PastDeal(BaseModel):
     later_observation_days: int
     highest_later_price_per_adult_eur: float | None
     outcome: Outcome
+    horizon_observation_days: int
+    median_later_price_per_adult_eur: float | None
+    lowest_later_price_per_adult_eur: float | None
+    buy_outcome: BuyOutcome
+    saved_eur_per_adult: float | None
+    regret_eur_per_adult: float | None
     rating: feedback.Rating | None
 
 
@@ -78,6 +97,10 @@ class WatchBacktest(BaseModel):
     deals: int
     outcomes: dict[Outcome, int]
     precision: float | None
+    buy_outcomes: dict[BuyOutcome, int]
+    good_buy_rate: float | None
+    median_saved_eur_per_adult: float | None
+    median_regret_eur_per_adult: float | None
     alerts: int
     weeks: float
     alerts_per_week: float
@@ -93,6 +116,10 @@ class Backtest(BaseModel):
 
 def _num(v) -> float | None:
     return None if v is None else float(v)
+
+
+def _median(values: list[float]) -> float | None:
+    return round(median(values), 2) if values else None
 
 
 def _built(conn: psycopg.Connection) -> bool:
@@ -149,9 +176,16 @@ def summary(conn: psycopg.Connection, now: datetime) -> Backtest:
                     "price_per_adult_eur": float(r["price_per_adult_eur"]),
                     "baseline_per_adult_eur": _num(r["baseline_per_adult_eur"]),
                     "pct_below_baseline": _num(r["pct_below_baseline"]),
-                    "highest_later_price_per_adult_eur": _num(
-                        r["highest_later_price_per_adult_eur"]
-                    ),
+                    **{
+                        c: _num(r[c])
+                        for c in (
+                            "highest_later_price_per_adult_eur",
+                            "median_later_price_per_adult_eur",
+                            "lowest_later_price_per_adult_eur",
+                            "saved_eur_per_adult",
+                            "regret_eur_per_adult",
+                        )
+                    },
                     "rating": r["feedback_rating"],
                 }
             )
@@ -169,6 +203,8 @@ def summary(conn: psycopg.Connection, now: datetime) -> Backtest:
         deals = by_watch.get(w["id"], [])
         outcomes = {o: sum(1 for d in deals if d.outcome == o) for o in OUTCOMES}
         judged = outcomes["real_dip"] + outcomes["stayed_low"]
+        buy_outcomes = {o: sum(1 for d in deals if d.buy_outcome == o) for o in BUY_OUTCOMES}
+        buys = [d for d in deals if d.buy_outcome in JUDGED_BUYS]
         weeks = max((now - w["created_at"]) / timedelta(weeks=1), 1.0)
         out.append(
             WatchBacktest(
@@ -179,6 +215,10 @@ def summary(conn: psycopg.Connection, now: datetime) -> Backtest:
                 deals=len(deals),
                 outcomes=outcomes,
                 precision=round(outcomes["real_dip"] / judged, 3) if judged else None,
+                buy_outcomes=buy_outcomes,
+                good_buy_rate=round(buy_outcomes["good_buy"] / len(buys), 3) if buys else None,
+                median_saved_eur_per_adult=_median([d.saved_eur_per_adult for d in buys]),
+                median_regret_eur_per_adult=_median([d.regret_eur_per_adult for d in buys]),
                 alerts=w["alerts"],
                 weeks=round(weeks, 1),
                 alerts_per_week=round(w["alerts"] / weeks, 2),

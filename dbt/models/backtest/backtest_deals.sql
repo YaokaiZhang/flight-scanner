@@ -1,12 +1,32 @@
--- Backtest: was each past Deal a real dip? Judged from what the same trip (origin, destination,
--- outbound, return) cost on the Helsinki days after the Deal was detected, up to as_of.
+-- Backtest: how did each past Deal turn out? Judged from what the same trip (origin,
+-- destination, outbound, return) cost on the Helsinki days after the Deal was detected, up to
+-- as_of. Two labels per Deal.
 --   Deals that failed Verification and were never alerted are left out (never a Deal).
 --   Deal price: the per-adult cached price of its first Alert, or, when it was never alerted,
 --   the price its current Alert round is due on.
 --   Baseline: the Baseline the Deal records (app.deals; refreshed while it is a Candidate).
 --   Later daily price: the day's cheapest Leg price (one way), or the cheaper of the day's
 --   single-ticket Round-trip price and its outbound + return Leg prices (ADR-0001), any source.
--- Outcome:
+--
+-- buy_outcome (primary): was booking when alerted a good decision? Judged on the later days in
+-- the horizon: (detected day, detected day + backtest_horizon_days], up to the outbound date.
+-- Needs no Baseline, so threshold-only Deals are judged too. "Enough days" = at least
+-- backtest_min_later_days later days in the horizon; median / lowest = of those days' prices.
+--   waiting_paid_off  enough days and the lowest later price fell below
+--                     Deal price x (1 - backtest_regret_drop). Final as soon as it happens, even
+--                     before the horizon is over: more days only lower the lowest price.
+--   good_buy          horizon over, enough days, median later price at least
+--                     Deal price x (1 + backtest_good_buy_rise), and never that drop
+--   no_gain           horizon over, enough days, neither (the price stayed about the same)
+--   inconclusive      horizon over with too few later days
+--   pending           otherwise: the horizon is not over yet
+--   The horizon is over once its last day (the earlier of detected day + horizon and the
+--   outbound date) is before today: today's prices are still coming in.
+--   saved_eur_per_adult = median later - Deal price (negative: it got cheaper);
+--   regret_eur_per_adult = max(Deal price - lowest later, 0); both only for the three verdicts.
+--
+-- outcome (secondary, kept for continuity): was the Deal a real dip below its Baseline?
+-- Judged on every later day up to as_of.
 --   real_dip      some later daily price climbed back at least backtest_recovery_share of the way
 --                 from the Deal price to the Baseline
 --   stayed_low    never did, over at least backtest_min_later_days later observation days
@@ -121,9 +141,35 @@ later as (
     group by deal_id
 ),
 
+horizon as (
+    select
+        y.deal_id,
+        count(*) as horizon_observation_days,
+        cast(
+            percentile_cont(0.5) within group (order by y.price_per_adult_eur) as numeric(10, 2)
+        ) as median_later_price_per_adult_eur,
+        min(y.price_per_adult_eur) as lowest_later_price_per_adult_eur
+    from daily as y
+    inner join deals as d on d.deal_id = y.deal_id
+    where
+        {{ dbt.datediff('d.detected_day', 'y.obs_day', 'day') }}
+        <= {{ var('backtest_horizon_days') }}
+        and y.obs_day <= d.outbound_date
+    group by y.deal_id
+),
+
 judged as (
     select
         d.*,
+        coalesce(h.horizon_observation_days, 0) as horizon_observation_days,
+        h.median_later_price_per_adult_eur,
+        h.lowest_later_price_per_adult_eur,
+        coalesce(h.horizon_observation_days, 0)
+        >= {{ var('backtest_min_later_days') }} as enough_horizon_days,
+        h.lowest_later_price_per_adult_eur
+        < d.price_per_adult_eur * (1 - {{ var('backtest_regret_drop') }}) as price_dropped,
+        h.median_later_price_per_adult_eur
+        >= d.price_per_adult_eur * (1 + {{ var('backtest_good_buy_rise') }}) as price_rose,
         coalesce(l.later_observation_days, 0) as later_observation_days,
         l.highest_later_price_per_adult_eur,
         l.last_observation_day,
@@ -135,6 +181,26 @@ judged as (
         * (d.baseline_per_adult_eur - d.price_per_adult_eur) as recovered
     from deals as d
     left join later as l on l.deal_id = d.deal_id
+    left join horizon as h on h.deal_id = d.deal_id
+),
+
+labelled as (
+    select
+        j.*,
+        case
+            when j.enough_horizon_days and j.price_dropped then 'waiting_paid_off'
+            -- the horizon's last day (detected day + horizon, or departure) is not over yet
+            when
+                {{ dbt.datediff('j.detected_day', 't.today', 'day') }}
+                <= {{ var('backtest_horizon_days') }}
+                and j.outbound_date >= t.today
+                then 'pending'
+            when not j.enough_horizon_days then 'inconclusive'
+            when j.price_rose then 'good_buy'
+            else 'no_gain'
+        end as buy_outcome
+    from judged as j
+    cross join as_of_day as t
 )
 
 select
@@ -168,6 +234,18 @@ select
         when j.outbound_date < t.today then 'inconclusive'
         else 'pending'
     end as outcome,
+    j.horizon_observation_days,
+    j.median_later_price_per_adult_eur,
+    j.lowest_later_price_per_adult_eur,
+    j.buy_outcome,
+    case
+        when j.buy_outcome in ('good_buy', 'waiting_paid_off', 'no_gain')
+            then j.median_later_price_per_adult_eur - j.price_per_adult_eur
+    end as saved_eur_per_adult,
+    case
+        when j.buy_outcome in ('good_buy', 'waiting_paid_off', 'no_gain')
+            then greatest(j.price_per_adult_eur - j.lowest_later_price_per_adult_eur, 0)
+    end as regret_eur_per_adult,
     {{ as_of() }} as computed_at
-from judged as j
+from labelled as j
 cross join as_of_day as t

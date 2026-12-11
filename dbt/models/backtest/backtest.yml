@@ -3,8 +3,10 @@ version: 2
 models:
   - name: backtest_deals
     description: >
-      Every past Deal judged from the prices of the same trip on the days after its detection:
-      a real dip (the price went back toward the Baseline) or not. One row per Deal.
+      Every past Deal judged from the prices of the same trip on the days after its detection.
+      buy_outcome (primary): was booking when alerted a good decision, judged on the later days
+      within backtest_horizon_days (cut at departure). outcome (secondary): a real dip (the price
+      went back toward the Baseline) or not. One row per Deal.
     columns:
       - name: deal_id
         data_tests: [unique, not_null]
@@ -28,3 +30,33 @@ models:
           - accepted_values:
               arguments:
                 values: [real_dip, stayed_low, pending, inconclusive, unjudged]
+      - name: horizon_observation_days
+        description: >
+          Days with a price for this trip in the horizon: after the detection day, up to
+          backtest_horizon_days later and no later than the outbound date.
+        data_tests: [not_null]
+      - name: median_later_price_per_adult_eur
+        description: Median of the later daily prices in the horizon (null without any).
+      - name: lowest_later_price_per_adult_eur
+        description: Lowest later daily price in the horizon (null without any).
+      - name: buy_outcome
+        description: >
+          Was booking when alerted a good decision? Needs at least backtest_min_later_days days
+          in the horizon. waiting_paid_off: the lowest later price fell more than
+          backtest_regret_drop below the Deal price (final as soon as it does). good_buy: horizon
+          over, the median later price at least backtest_good_buy_rise above the Deal price and
+          no such drop. no_gain: horizon over, neither. inconclusive: horizon over (or departed)
+          with too few later days. pending: horizon not over yet. No Baseline needed.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [good_buy, waiting_paid_off, no_gain, pending, inconclusive]
+      - name: saved_eur_per_adult
+        description: >
+          Median later price minus the Deal price, per adult (negative: it got cheaper). Only for
+          good_buy, waiting_paid_off and no_gain.
+      - name: regret_eur_per_adult
+        description: >
+          How much cheaper the lowest later price was than the Deal price, per adult (0 if never
+          cheaper). Only for good_buy, waiting_paid_off and no_gain.

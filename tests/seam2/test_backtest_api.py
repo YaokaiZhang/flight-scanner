@@ -69,6 +69,16 @@ def test_before_any_deal_every_watch_has_an_empty_backtest(api):
         "unjudged": 0,
     }
     assert quiet["precision"] is None
+    assert quiet["buy_outcomes"] == {
+        "good_buy": 0,
+        "waiting_paid_off": 0,
+        "no_gain": 0,
+        "pending": 0,
+        "inconclusive": 0,
+    }
+    assert quiet["good_buy_rate"] is None
+    assert quiet["median_saved_eur_per_adult"] is None
+    assert quiet["median_regret_eur_per_adult"] is None
     assert (quiet["alerts"], quiet["alerts_per_week"]) == (0, 0)
     assert quiet["pct_below_baseline"]["median"] is None
     assert [b["deals"] for b in quiet["pct_below_baseline"]["buckets"]] == [0, 0, 0, 0, 0]
@@ -98,6 +108,8 @@ def test_a_threshold_only_deal_is_unjudged_and_counts_toward_the_alert_rate(api,
     assert (barcelona["alerts"], barcelona["weeks"], barcelona["alerts_per_week"]) == (1, 3, 0.33)
     [past] = barcelona["past_deals"]
     assert (past["deal_id"], past["pct_below_baseline"], past["rating"]) == (deal["id"], None, "up")
+    # no Baseline needed for the good-buy label: the horizon passed with no later prices in it
+    assert (past["buy_outcome"], past["horizon_observation_days"]) == ("inconclusive", 0)
     assert (barcelona["feedback"]["up"], barcelona["feedback"]["down"]) == (1, 0)
     unjudged = next(f for f in barcelona["feedback"]["by_outcome"] if f["outcome"] == "unjudged")
     assert (unjudged["up"], unjudged["down"], unjudged["unrated"]) == (1, 0, 0)

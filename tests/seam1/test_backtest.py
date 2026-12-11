@@ -3,6 +3,9 @@
 A week of normal HEL-BCN prices (~100) makes a route Baseline; a fare of 50 on day 8 becomes a
 Deal. What the same trip costs on the following days decides whether it was a real dip (the price
 went back toward the Baseline) or not (it stayed low). Read through GET /backtest.
+
+The good-buy label judges booking when alerted from the 14 later days after detection (day 8 is
+29 Oct, so through 12 Nov): final once 12 Nov is over, or as soon as waiting paid off.
 """
 
 from datetime import UTC, date, datetime, timedelta
@@ -61,6 +64,12 @@ def later_days(pipeline, prices: list[dict], first_day: int = 9) -> None:
     pipeline.run()
 
 
+def after_the_horizon(pipeline) -> None:
+    """Rebuild the backtest on 13 Nov: the 14-day horizon after 29 Oct is over."""
+    pipeline.clock.set(START + timedelta(days=23))
+    pipeline.rebuild()
+
+
 def backtest(pipeline) -> dict:
     with TestClient(create_app(pipeline.db, pipeline.clock)) as api:
         response = api.get("/backtest")
@@ -85,6 +94,72 @@ def test_a_deal_whose_price_later_returns_to_the_baseline_was_a_real_dip(pipelin
     assert deal["highest_later_price_per_adult_eur"] == 100
     assert result["outcomes"]["real_dip"] == 1
     assert result["precision"] == 1.0
+    # still inside the horizon: booking cannot be judged yet
+    assert (deal["buy_outcome"], deal["horizon_observation_days"]) == ("pending", 3)
+    assert (deal["saved_eur_per_adult"], deal["regret_eur_per_adult"]) == (None, None)
+    assert result["good_buy_rate"] is None
+
+
+def test_a_deal_whose_price_rose_and_never_fell_below_it_was_a_good_buy(pipeline):
+    pipeline.create_watch(watch(ONE_WAY_20_NOV))
+    deal_on_day_8(pipeline)
+    later_days(pipeline, [payload([leg("HEL", "BCN", "2026-11-20", p)]) for p in (60, 95, 100)])
+
+    after_the_horizon(pipeline)
+
+    result = backtest(pipeline)
+    [deal] = result["past_deals"]
+    assert deal["buy_outcome"] == "good_buy"
+    assert deal["horizon_observation_days"] == 3
+    assert deal["median_later_price_per_adult_eur"] == 95
+    assert deal["lowest_later_price_per_adult_eur"] == 60
+    assert (deal["saved_eur_per_adult"], deal["regret_eur_per_adult"]) == (45, 0)
+    assert result["buy_outcomes"] == {
+        "good_buy": 1,
+        "waiting_paid_off": 0,
+        "no_gain": 0,
+        "pending": 0,
+        "inconclusive": 0,
+    }
+    assert result["good_buy_rate"] == 1.0
+    assert (result["median_saved_eur_per_adult"], result["median_regret_eur_per_adult"]) == (45, 0)
+
+
+def test_a_deal_whose_price_later_fell_more_than_5_percent_is_final_at_once(pipeline):
+    pipeline.create_watch(watch(ONE_WAY_20_NOV))
+    deal_on_day_8(pipeline)
+
+    # 45 is 10% under the Deal price: waiting would have paid off, whatever comes later
+    later_days(pipeline, [payload([leg("HEL", "BCN", "2026-11-20", p)]) for p in (50, 45, 60)])
+
+    result = backtest(pipeline)
+    [deal] = result["past_deals"]
+    assert deal["buy_outcome"] == "waiting_paid_off"
+    assert (deal["median_later_price_per_adult_eur"], deal["lowest_later_price_per_adult_eur"]) == (
+        50,
+        45,
+    )
+    assert (deal["saved_eur_per_adult"], deal["regret_eur_per_adult"]) == (0, 5)
+    assert result["buy_outcomes"]["waiting_paid_off"] == 1
+    assert result["good_buy_rate"] == 0.0
+    assert (result["median_saved_eur_per_adult"], result["median_regret_eur_per_adult"]) == (0, 5)
+
+
+def test_a_deal_whose_price_stayed_about_the_same_brought_no_gain(pipeline):
+    pipeline.create_watch(watch(ONE_WAY_20_NOV))
+    deal_on_day_8(pipeline)
+    # never 5% below 50, median 51: under the 10% rise of a good buy
+    later_days(pipeline, [payload([leg("HEL", "BCN", "2026-11-20", p)]) for p in (50, 52, 51)])
+
+    assert backtest(pipeline)["past_deals"][0]["buy_outcome"] == "pending"
+    after_the_horizon(pipeline)
+
+    result = backtest(pipeline)
+    [deal] = result["past_deals"]
+    assert deal["buy_outcome"] == "no_gain"
+    assert (deal["saved_eur_per_adult"], deal["regret_eur_per_adult"]) == (1, 0)
+    assert result["buy_outcomes"]["no_gain"] == 1
+    assert result["good_buy_rate"] == 0.0
 
 
 def test_a_deal_whose_price_stays_low_was_not_a_real_dip(pipeline):
@@ -112,6 +187,22 @@ def test_a_deal_with_too_few_later_observations_is_still_pending(pipeline):
     [deal] = result["past_deals"]
     assert (deal["outcome"], deal["later_observation_days"]) == ("pending", 1)
     assert result["precision"] is None
+    assert deal["buy_outcome"] == "pending"
+
+
+def test_a_deal_with_too_few_later_days_in_the_horizon_is_inconclusive_after_it(pipeline):
+    pipeline.create_watch(watch(ONE_WAY_20_NOV))
+    deal_on_day_8(pipeline)
+    later_days(pipeline, [payload([leg("HEL", "BCN", "2026-11-20", 50)])])
+
+    after_the_horizon(pipeline)
+
+    result = backtest(pipeline)
+    [deal] = result["past_deals"]
+    assert (deal["buy_outcome"], deal["horizon_observation_days"]) == ("inconclusive", 1)
+    assert (deal["saved_eur_per_adult"], deal["regret_eur_per_adult"]) == (None, None)
+    assert result["buy_outcomes"]["inconclusive"] == 1
+    assert result["good_buy_rate"] is None
 
 
 def test_a_round_trip_deal_is_judged_by_its_later_outbound_plus_return_prices(pipeline):

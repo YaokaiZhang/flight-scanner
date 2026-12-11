@@ -70,9 +70,20 @@ function PriceTrack({ d }: { d: PastDeal }) {
 
 function Inspector({ w }: { w: WatchBacktest }) {
   const judged = w.outcomes.real_dip + w.outcomes.stayed_low;
+  const buys = w.buy_outcomes.good_buy + w.buy_outcomes.waiting_paid_off + w.buy_outcomes.no_gain;
   const most = Math.max(1, ...w.pct_below_baseline.buckets.map((b) => b.deals));
   return (
     <>
+      <section>
+        <h2 className="widget-label">Good buy</h2>
+        <div className="data-point">{pct(w.good_buy_rate)}</div>
+        <p className="data-desc">{buys ? <><em>{w.buy_outcomes.good_buy}</em> of {buys}</> : "Needs 14 days of later prices"}</p>
+        {buys > 0 && w.median_saved_eur_per_adult !== null && w.median_regret_eur_per_adult !== null && (
+          <p className="meta">
+            Median saved {formatEur(w.median_saved_eur_per_adult)} · regret {formatEur(w.median_regret_eur_per_adult)} per adult
+          </p>
+        )}
+      </section>
       <section>
         <h2 className="widget-label">Bounced back</h2>
         <div className="data-point">{pct(w.precision)}</div>

@@ -255,6 +255,7 @@ const json = (method: string, body?: unknown): RequestInit => ({
 
 // Backtest (ticket 11): each past Deal judged from the prices seen after it.
 export type Outcome = "real_dip" | "stayed_low" | "pending" | "inconclusive" | "unjudged";
+export type BuyOutcome = "good_buy" | "waiting_paid_off" | "no_gain" | "pending" | "inconclusive";
 
 export type PastDeal = {
   deal_id: number;
@@ -270,6 +271,12 @@ export type PastDeal = {
   later_observation_days: number;
   highest_later_price_per_adult_eur: number | null;
   outcome: Outcome;
+  horizon_observation_days: number; // later days in the good-buy horizon (14 days, to departure)
+  median_later_price_per_adult_eur: number | null;
+  lowest_later_price_per_adult_eur: number | null;
+  buy_outcome: BuyOutcome;
+  saved_eur_per_adult: number | null; // median later - Deal price; judged buys only
+  regret_eur_per_adult: number | null; // Deal price - lowest later (>= 0); judged buys only
   rating: Rating | null;
 };
 
@@ -283,6 +290,10 @@ export type WatchBacktest = {
   deals: number;
   outcomes: Record<Outcome, number>;
   precision: number | null; // real dips / (real dips + stayed low)
+  buy_outcomes: Record<BuyOutcome, number>;
+  good_buy_rate: number | null; // good buys / (good buys + waiting paid off + no gain)
+  median_saved_eur_per_adult: number | null;
+  median_regret_eur_per_adult: number | null;
   alerts: number;
   weeks: number;
   alerts_per_week: number;
