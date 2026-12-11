@@ -5,17 +5,26 @@
                         transport=databricks, sleep=lambda s: None)
     databricks.uploaded        # [(export_date, file name)] put on the volume
     databricks.files           # {volume path: bytes} on the volume now (after pruning)
+    databricks.bronze          # {landing relation: pyarrow Table}: the archive (ADR-0006)
     databricks.over_quota()    # Free Edition's fair-use quota is spent: runs fail with a quota
     databricks.go_down()       # every request answers 503
     databricks.recover()
+    databricks.model_returns(evaluation, expected)  # what the price model job (job id
+                                                    # MODEL_JOB_ID) writes to gold
+    databricks.model_fails()   # the price model job fails
 
 It answers the Files API (uploads, listing and deletes, kept in memory), Jobs API run-now /
 runs/get and the SQL Statement Execution API (`SELECT * FROM <catalog>.gold.<table>`,
-JSON_ARRAY). run-now runs the analytics job the way the workspace would, but on Postgres: the
-uploaded Parquet files are loaded into a scratch database as the silver tables (same names as on
-verda), then the shared dbt models (`LAKEHOUSE_SELECTOR`) are built there at the job's `as_of`
-and their tables become the gold rows.
-The bronze append and COPY INTO are not simulated.
+JSON_ARRAY). run-now runs the analytics job the way the workspace would, but on Postgres:
+  bronze  every archive file still on the volume (landing.*) is merged into `bronze` on its
+          payload id, as medallion.sql's MERGE does: a payload already archived, or found in a
+          newer file, is not added again; nothing is ever removed;
+  silver  bronze, plus the newest snapshot of each app/reference table, loaded into a scratch
+          database under the same schema.table as on verda;
+  gold    the shared dbt models (`LAKEHOUSE_SELECTOR`: the lakehouse models and what they build
+          on, i.e. the fx_rates seed and staging) built there at the job's `as_of`.
+The price model job is not run: it returns the rows given to `model_returns` (its logic is
+tested on its own, tests/seam1/test_price_model.py).
 """
 
 from __future__ import annotations
@@ -33,16 +42,18 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import psycopg
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from flight_scanner.db import DbSettings, connect
 from flight_scanner.lakehouse.base import GOLD_TABLES
+from flight_scanner.lakehouse.export import ARCHIVE_TABLES
 from flight_scanner.pipeline import dbt as dbt_files
 from flight_scanner.sources.polite_http import HttpResponse
 
 # the dbt models the Databricks job builds (databricks/databricks.yml): baseline_observations,
-# baselines, backtest_deals
-LAKEHOUSE_SELECTOR = "tag:lakehouse"
+# baselines, backtest_deals, and their parents (the fx_rates seed, staging over landing)
+LAKEHOUSE_SELECTOR = "+tag:lakehouse"
 QUOTA_MESSAGE = (
     "Run failed: the workspace exceeded its fair-use compute quota for today (QUOTA_EXCEEDED)"
 )
@@ -99,6 +110,7 @@ def _json(status: int, payload: dict) -> HttpResponse:
 
 class FakeDatabricks:
     HOST = "https://fake-workspace.cloud.databricks.com"
+    MODEL_JOB_ID = 2  # any other job id is the analytics job
 
     def __init__(self, admin_db: DbSettings, work_dir: Path):
         self.admin_db = replace(admin_db, dbname="postgres")
@@ -108,7 +120,22 @@ class FakeDatabricks:
         self.runs: dict[int, dict] = {}
         self.gold: dict[str, list[dict]] = {}
         self.chunks: dict[str, dict] = {}  # next_chunk_internal_link -> chunk
+        self.bronze: dict[str, pa.Table] = {}  # landing relation -> archived rows
+        self.model: dict[str, list[dict]] | None = None
+        self.model_failing = False
         self.mode = "ok"
+
+    def model_returns(self, evaluation: list[dict], expected: list[dict]) -> None:
+        self.model = {"price_model_evaluation": evaluation, "price_model_expected": expected}
+        self.model_failing = False
+
+    def model_fails(self) -> None:
+        self.model_failing = True
+
+    def bronze_payloads(self, relation: str) -> list[int]:
+        """The payload ids archived for `relation`, one per row (duplicates would show)."""
+        table = self.bronze.get(relation)
+        return [] if table is None else table.column(ARCHIVE_TABLES[relation]).to_pylist()
 
     def over_quota(self) -> None:
         self.mode = "over_quota"
@@ -178,6 +205,12 @@ class FakeDatabricks:
         params = request["job_parameters"]
         if self.mode == "over_quota":
             state = {"result_state": "FAILED", "state_message": QUOTA_MESSAGE}
+        elif request["job_id"] == self.MODEL_JOB_ID:
+            if self.model_failing or self.model is None:
+                state = {"result_state": "FAILED", "state_message": "train.py: boom"}
+            else:
+                self.gold.update(self.model)
+                state = {"result_state": "SUCCESS", "state_message": ""}
         else:
             try:
                 self.gold = self._job(
@@ -225,18 +258,22 @@ class FakeDatabricks:
     # --- the job on Postgres ---------------------------------------------------------------
 
     def _job(self, export_date: str, as_of: datetime) -> dict[str, list[dict]]:
-        files = {
-            p.rsplit("/", 1)[1].removesuffix(".parquet"): data
-            for p, data in self.files.items()
-            if p.rsplit("/", 2)[-2] == export_date
-        }
+        self._merge_bronze()
+        snapshots: dict[str, bytes] = {}  # relation -> the newest snapshot up to export_date
+        for p, data in sorted(self.files.items()):
+            folder, file_name = p.rsplit("/", 2)[-2:]
+            relation = file_name.removesuffix(".parquet")
+            if relation not in ARCHIVE_TABLES and folder <= export_date:
+                snapshots[relation] = data
         name = f"lakehouse_{uuid.uuid4().hex[:12]}"
         with psycopg.connect(self.admin_db.conninfo, autocommit=True) as admin:
             admin.execute(f'CREATE DATABASE "{name}"')
         db = replace(self.admin_db, dbname=name)
         try:
             with connect(db, autocommit=True) as conn:
-                for relation, data in files.items():
+                for relation, table in self.bronze.items():
+                    _load(conn, relation, table)
+                for relation, data in snapshots.items():
                     _load(conn, relation, pq.read_table(io.BytesIO(data)))
             self._dbt_build(db, as_of)
             with connect(db) as conn:
@@ -244,6 +281,25 @@ class FakeDatabricks:
         finally:
             with psycopg.connect(self.admin_db.conninfo, autocommit=True) as admin:
                 admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+    def _merge_bronze(self) -> None:
+        """medallion.sql's MERGE: each archive file on the volume, newest first, adds the rows of
+        payloads that are neither in bronze yet nor in a newer file."""
+        for relation, key in ARCHIVE_TABLES.items():
+            files = sorted(
+                ((p, data) for p, data in self.files.items() if p.endswith(f"/{relation}.parquet")),
+                reverse=True,  # the folder is the export date: newest first
+            )
+            archived = self.bronze.get(relation)
+            seen = set(archived.column(key).to_pylist()) if archived is not None else set()
+            parts = [] if archived is None else [archived]
+            for _, data in files:
+                table = pq.read_table(io.BytesIO(data))
+                known = pa.array(sorted(seen), table[key].type)
+                parts.append(table.filter(pc.invert(pc.is_in(table[key], value_set=known))))
+                seen.update(table.column(key).to_pylist())
+            if parts:
+                self.bronze[relation] = pa.concat_tables(parts, promote_options="default")
 
     def _dbt_build(self, db: DbSettings, as_of: datetime) -> None:
         profiles = dbt_files.write_profiles(db, self.work_dir / "profiles", threads=2)
@@ -273,7 +329,7 @@ class FakeDatabricks:
 
 
 def _load(conn: psycopg.Connection, relation: str, table: pa.Table) -> None:
-    """A silver table: the exported snapshot under the same schema.table as on verda."""
+    """A silver table (bronze archive or snapshot) under the same schema.table as on verda."""
     schema, name = relation.split(".")
     conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
     columns = ", ".join(f'"{f.name}" {_pg_type(f.type)}' for f in table.schema)

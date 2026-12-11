@@ -83,7 +83,7 @@ ROW = ["route", "2026-11-01", "100.00", "84", "2026-11-11T03:00:00.000Z"]
 @pytest.fixture
 def export(tmp_path: Path) -> Export:
     tables = []
-    for relation in ("staging.stg_leg_prices", "history.leg_price_history"):
+    for relation in ("landing.leg_prices", "app.watch_slots"):
         path = tmp_path / f"{relation}.parquet"
         path.write_bytes(b"PAR1" + relation.encode())
         tables.append(ExportedTable(relation, path, rows=3))
@@ -127,10 +127,10 @@ def test_a_run_uploads_the_export_runs_the_job_and_reads_gold_back(export):
     folder = "/Volumes/flight_scanner/bronze/exports/2026-11-11"
     assert calls[:3] == [
         ("PUT", f"/api/2.0/fs/directories{folder}"),
-        ("PUT", f"/api/2.0/fs/files{folder}/staging.stg_leg_prices.parquet?overwrite=true"),
-        ("PUT", f"/api/2.0/fs/files{folder}/history.leg_price_history.parquet?overwrite=true"),
+        ("PUT", f"/api/2.0/fs/files{folder}/landing.leg_prices.parquet?overwrite=true"),
+        ("PUT", f"/api/2.0/fs/files{folder}/app.watch_slots.parquet?overwrite=true"),
     ]
-    assert transport.calls[1][3] == b"PAR1staging.stg_leg_prices"
+    assert transport.calls[1][3] == b"PAR1landing.leg_prices"
     assert calls[3] == ("POST", "/api/2.2/jobs/run-now")
     assert json.loads(transport.calls[3][3]) == {
         "job_id": 42,
@@ -159,6 +159,77 @@ def test_a_run_uploads_the_export_runs_the_job_and_reads_gold_back(export):
         ],
         "backtest_deals": [],
     }
+    assert (result.model, result.model_status) == (None, None)  # no model job configured
+
+
+EVALUATION_COLUMNS = [("rule", "STRING"), ("good_buy_rate", "DOUBLE"), ("alerts", "LONG")]
+EXPECTED_COLUMNS = [("destination", "STRING"), ("valid_on", "DATE"), ("expected", "DECIMAL")]
+
+
+def model_script(*job_end):
+    """The happy script up to the gold reads, then the price model job (job 43)."""
+    return [
+        *happy_script()[:-1],
+        ok({"run_id": 78, "number_in_job": 1}),
+        *job_end,
+    ]
+
+
+def test_the_price_model_job_runs_after_the_analytics_job_and_its_tables_are_read(export):
+    transport = ScriptedTransport(
+        *model_script(
+            terminated(),
+            statement([["median", "0.4", "40"], ["model", "0.6", "32"]], EVALUATION_COLUMNS),
+            statement([["BCN", "2026-11-11", "120.00"]], EXPECTED_COLUMNS),
+            ok({"contents": []}),
+        )
+    )
+
+    result = lakehouse(transport, model_job_id=43).run(export)
+
+    calls = [(m, u.removeprefix(HOST)) for m, u, *_ in transport.calls]
+    assert calls[8] == ("POST", "/api/2.2/jobs/run-now")
+    assert json.loads(transport.calls[8][3]) == {
+        "job_id": 43,
+        "job_parameters": {"as_of": "2026-11-11T03:00:00+00:00", "export_date": "2026-11-11"},
+    }
+    assert [json.loads(c[3])["statement"] for c in transport.calls[10:12]] == [
+        "SELECT * FROM flight_scanner.gold.price_model_evaluation",
+        "SELECT * FROM flight_scanner.gold.price_model_expected",
+    ]
+    assert result.model_status == "ok"
+    assert result.model["price_model_evaluation"][1] == {
+        "rule": "model",
+        "good_buy_rate": 0.6,
+        "alerts": 32,
+    }
+    assert result.model["price_model_expected"] == [
+        {"destination": "BCN", "valid_on": date(2026, 11, 11), "expected": Decimal("120.00")}
+    ]
+    assert result.gold["baselines"]
+
+
+def test_a_failing_price_model_job_never_costs_the_baselines(export):
+    transport = ScriptedTransport(
+        *model_script(terminated("FAILED", "train.py: ValueError"), ok({"contents": []}))
+    )
+
+    result = lakehouse(transport, model_job_id=43).run(export)
+
+    assert result.gold["baselines"]
+    assert (result.model, result.model_status) == (None, "failed")
+    assert "ValueError" in result.model_detail
+
+
+def test_a_price_model_job_over_quota_is_reported_as_unavailable(export):
+    transport = ScriptedTransport(
+        *model_script(terminated("FAILED", "QUOTA_EXCEEDED for today"), ok({"contents": []}))
+    )
+
+    result = lakehouse(transport, model_job_id=43).run(export)
+
+    assert (result.model_status, result.gold["baselines"] != []) == ("unavailable", True)
+    assert result.model_detail.startswith("over_quota")
 
 
 def test_the_token_goes_only_into_the_authorization_header(export):
@@ -335,9 +406,26 @@ def test_settings_turn_the_lakehouse_on_only_when_asked():
         )
     )
     assert isinstance(lh, DatabricksLakehouse)
-    assert (lh.host, lh.job_id, lh.catalog, lh.volume) == (
+    assert (lh.host, lh.job_id, lh.catalog, lh.volume, lh.model_job_id) == (
         HOST,
         42,
         "fs",
         "/Volumes/fs/bronze/exports",
+        None,
     )
+    with_model = build_lakehouse(
+        Settings.from_env(
+            {
+                "FS_LAKEHOUSE": "databricks",
+                "DATABRICKS_HOST": "adb-123.cloud.databricks.com",
+                "DATABRICKS_TOKEN": "dapi-x",
+                "FS_DATABRICKS_JOB_ID": "42",
+                "FS_DATABRICKS_WAREHOUSE_ID": "wh-1",
+                "FS_DATABRICKS_MODEL_JOB_ID": "43",
+                "FS_MODEL_MIN_GOOD_BUY_GAIN": "0.05",
+            }
+        )
+    )
+    assert with_model.model_job_id == 43
+    assert with_model.model_gate.min_good_buy_gain == 0.05
+    assert with_model.model_gate.min_alert_ratio == 0.5

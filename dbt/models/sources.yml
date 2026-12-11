@@ -67,3 +67,7 @@ sources:
         description: >
           Baseline versions the lakehouse published (change-only; method prefixed with the
           engine, e.g. databricks/daily_min_median_60d).
+      - name: model_expected_prices
+        description: >
+          The price model's expected prices per trip group and valid_on date (ADR-0006),
+          published only while its latest evaluation beats the median Baseline.

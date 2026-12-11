@@ -74,7 +74,7 @@ models:
         data_tests:
           - accepted_values:
               arguments:
-                values: [route, country, price_insight, provisional]
+                values: [model, route, country, price_insight, provisional]
       - name: baseline_mad_eur
         description: >
           Spread (median absolute deviation, EUR per adult) of the Baseline the trip was judged

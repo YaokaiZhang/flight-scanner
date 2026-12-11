@@ -9,6 +9,10 @@
 --   No Baseline at all: only a Price threshold can make a Candidate.
 --   A Watch whose threshold match is "either" instead takes a trip that passes either test,
 --   against any Baseline tier.
+-- Model Baseline (ADR-0006): with the model tier switched on (var model_baseline_enabled,
+-- default off) a trip is judged against the price model's published expected price first, as
+-- strictly as a route Baseline; marts.model_baselines is empty otherwise, so the order above
+-- is unchanged by default.
 -- Each Candidate carries the Baseline version (tier, method, computed_at, support) it was judged
 -- against; record_deals copies these columns into app.deals as they are. Verification
 -- (flight_scanner.verification) repeats this test on the live price.
@@ -79,6 +83,17 @@ tiers as (
         and i.destination = s.destination
         and i.outbound_date = s.outbound_date
         and (i.return_date = s.return_date or (i.return_date is null and s.return_date is null))
+    union all
+    select
+        s.watch_id, s.origin, s.destination, s.outbound_date, s.return_date,
+        m.tier, m.median_per_adult_eur, m.mad_eur, m.method, m.computed_at,
+        m.observations, m.observation_days
+    from priced_slots as s
+    inner join {{ ref('model_baselines') }} as m
+        on m.origin_city = s.origin_city
+        and m.destination = s.destination
+        and m.outbound_date = s.outbound_date
+        and m.stay_bucket = s.stay_bucket
 ),
 
 judged as (
@@ -86,6 +101,7 @@ judged as (
         s.*,
         b.tier as baseline_tier,
         b.median_per_adult_eur as baseline_per_adult_eur,
+        b.mad_eur as baseline_mad_eur,
         b.method as baseline_method,
         b.computed_at as baseline_computed_at,
         b.observations as baseline_observations,
@@ -93,6 +109,7 @@ judged as (
         row_number() over (
             partition by s.watch_id, s.origin, s.destination, s.outbound_date, s.return_date
             order by case b.tier
+                when 'model' then 0
                 when 'route' then 1
                 when 'country' then 2
                 when 'price_insight' then 3
@@ -101,7 +118,6 @@ judged as (
         ) as tier_rank
     from priced_slots as s
     left join tiers as b
-        b.mad_eur as baseline_mad_eur,
         on b.watch_id = s.watch_id
         and b.origin = s.origin
         and b.destination = s.destination
@@ -152,7 +168,7 @@ select
 from tested
 where case
     when price_threshold_match = 'either' then under_threshold or coalesce(below_baseline, false)
-    when baseline_tier in ('route', 'country', 'price_insight')
+    when baseline_tier in ('model', 'route', 'country', 'price_insight')
         then below_baseline and (price_threshold_eur is null or under_threshold)
     -- a low-confidence provisional Baseline never vetoes a Price threshold
     when baseline_tier = 'provisional' and price_threshold_eur is null then below_baseline

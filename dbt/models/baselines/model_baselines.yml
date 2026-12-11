@@ -1,0 +1,21 @@
+version: 2
+
+models:
+  - name: model_baselines
+    description: >
+      The price model's expected price per adult for today (tier `model`, ADR-0006), per trip
+      group, as the lakehouse published it after the model beat the median Baseline in its
+      latest evaluation. Empty unless var model_baseline_enabled (or env FS_MODEL_BASELINE) is
+      on; then marts.candidates judges a trip against it before the median tiers.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [origin_city, destination, outbound_date, stay_bucket]
+    columns:
+      - name: tier
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [model]
+      - name: median_per_adult_eur
+        data_tests: [not_null]

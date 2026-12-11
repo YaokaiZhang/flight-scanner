@@ -103,14 +103,16 @@ class PipelineHarness:
         )
         return google
 
-    def use_databricks(self) -> FakeDatabricks:
-        """Turn on the daily lakehouse job: the Databricks adapter against a fake workspace."""
+    def use_databricks(self, model_job: bool = False) -> FakeDatabricks:
+        """Turn on the daily lakehouse job: the Databricks adapter against a fake workspace;
+        `model_job` also configures the price model job (`databricks.model_returns(...)`)."""
         databricks = FakeDatabricks(self.db, self.runtime.work_dir)
         self.runtime.lakehouse = DatabricksLakehouse(
             FakeDatabricks.HOST,
             "test-token",
             job_id=1,
             warehouse_id="test-warehouse",
+            model_job_id=FakeDatabricks.MODEL_JOB_ID if model_job else None,
             transport=databricks,
             sleep=lambda s: None,
         )

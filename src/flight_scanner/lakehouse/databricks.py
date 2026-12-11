@@ -8,9 +8,13 @@ One `run(export)`:
      `dbt build --select baseline_observations baselines backtest_deals`); see databricks/;
   3. polls the run until it terminates;
   4. reads the gold tables through a SQL warehouse (SQL Statement Execution API, JSON_ARRAY);
-  5. deletes export folders RETENTION_DAYS or more older than this export (Files API). The
-     job keeps bronze to the same window (databricks/sql/medallion.sql). Best effort: a
-     failed prune is logged, never fails a run, and the next run tries again.
+  5. optionally (model_job_id) starts the price model job the same way and reads its tables
+     (MODEL_TABLES); its failure or unavailability is reported in the result, never raised:
+     the Baselines and the backtest are published either way;
+  6. deletes export folders RETENTION_DAYS or more older than this export (Files API). Only
+     the volume (the transfer area) is pruned: bronze keeps every landed row (ADR-0006), and
+     the job re-reads every file still on the volume, so a missed load heals itself. Best
+     effort: a failed prune is logged, never fails a run, and the next run tries again.
 
 Errors: HTTP 429 or any answer mentioning a quota -> LakehouseUnavailable("over_quota");
 network errors, 5xx (after retries) and a run that does not finish in time ->
@@ -32,6 +36,7 @@ from urllib.parse import quote
 
 from flight_scanner.lakehouse.base import (
     GOLD_TABLES,
+    MODEL_TABLES,
     Export,
     LakehouseError,
     LakehouseResult,
@@ -41,9 +46,9 @@ from flight_scanner.sources.polite_http import HttpResponse, Transport, urllib_t
 
 log = logging.getLogger(__name__)
 
-# Export dates kept on the volume and in bronze: nothing reads older snapshots (silver takes
-# the newest; each staging snapshot holds the whole history), and a week covers a reprocess of
-# landing that went wrong. medallion.sql uses the same number (a test checks it).
+# Export dates kept on the exports volume, the transfer area. Bronze keeps everything; the job
+# merges every archive file still on the volume, so a load missed on one day is caught up on the
+# next ones within this window (and after that, the unadvanced watermark resends the rows).
 RETENTION_DAYS = 7
 
 TERMINAL = {"TERMINATED", "SKIPPED", "INTERNAL_ERROR"}
@@ -82,6 +87,8 @@ class DatabricksLakehouse:
         warehouse_id: str,
         catalog: str = "flight_scanner",
         volume: str = "/Volumes/flight_scanner/bronze/exports",
+        model_job_id: int | None = None,
+        model_gate: Any = None,
         transport: Transport | None = None,
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
@@ -98,6 +105,8 @@ class DatabricksLakehouse:
         self.warehouse_id = warehouse_id
         self.catalog = catalog
         self.volume = volume.rstrip("/")
+        self.model_job_id = model_job_id
+        self.model_gate = model_gate  # job.ModelGate; None = its defaults
         self.transport = transport or urllib_transport
         self.sleep = sleep
         self.monotonic = monotonic
@@ -118,25 +127,44 @@ class DatabricksLakehouse:
                 body=t.path.read_bytes(),
                 content_type="application/octet-stream",
             )
-        started = self._json(
-            "POST",
-            "/api/2.2/jobs/run-now",
-            {
-                "job_id": self.job_id,
-                "job_parameters": {
-                    "as_of": export.as_of.isoformat(),
-                    "export_date": export.export_date.isoformat(),
-                },
-            },
-        )
-        run_id = str(started["run_id"])
-        self._wait(run_id)
+        params = {
+            "as_of": export.as_of.isoformat(),
+            "export_date": export.export_date.isoformat(),
+        }
+        run_id = self._run_job(self.job_id, params)
         gold = {t: self._select(f"SELECT * FROM {self.catalog}.gold.{t}") for t in GOLD_TABLES}
+        model, model_status, model_detail = None, None, None
+        if self.model_job_id is not None:
+            try:
+                self._run_job(self.model_job_id, params)
+                model = {
+                    t: self._select(f"SELECT * FROM {self.catalog}.gold.{t}") for t in MODEL_TABLES
+                }
+                model_status = "ok"
+            except LakehouseUnavailable as e:  # the Baselines are still published
+                model_status, model_detail = "unavailable", f"{e.reason}: {e.detail}"
+            except LakehouseError as e:
+                model_status, model_detail = "failed", str(e)
         try:
             self._prune_exports(export.export_date)
         except Exception:  # retention must never cost a published run
             log.warning("pruning old export folders failed; the next run retries", exc_info=True)
-        return LakehouseResult(remote_run_id=run_id, gold=gold)
+        return LakehouseResult(
+            remote_run_id=run_id,
+            gold=gold,
+            model=model,
+            model_status=model_status,
+            model_detail=model_detail,
+        )
+
+    def _run_job(self, job_id: int, params: dict[str, str]) -> str:
+        """Start a job (Jobs API run-now) and wait for it; returns its run id."""
+        started = self._json(
+            "POST", "/api/2.2/jobs/run-now", {"job_id": job_id, "job_parameters": params}
+        )
+        run_id = str(started["run_id"])
+        self._wait(run_id)
+        return run_id
 
     def _prune_exports(self, export_date: date) -> list[str]:
         """Delete the export folders dated RETENTION_DAYS or more before `export_date`."""

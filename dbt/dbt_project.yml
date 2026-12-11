@@ -24,16 +24,19 @@ vars:
   # Analytical layer (ticket 12): Baselines the lakehouse published are used for detection
   # until they are this old; then the operational recompute takes over again.
   published_baseline_max_age_days: 7
+  # Price model (ADR-0006): judge trips against the model's published expected price first
+  # (tier model, marts.model_baselines). Off by default; env FS_MODEL_BASELINE=on also works.
+  model_baseline_enabled: false
   # Backtest (marts.backtest_deals)
   backtest_recovery_share: 0.5  # a real dip: a later price climbs this share back to the Baseline
   backtest_min_later_days: 3  # ... else "stayed low" once this many later days were observed
-  # Verification (ticket 08): sources that only check Candidates live. Their prices (and Price-
-  # insight history) are Fare observations for Baselines but never a trip's current price.
-  verification_sources: ["serpapi"]
   # Good buy (was booking when alerted right?): judged on the later days in this horizon
   backtest_horizon_days: 14  # later days after the detection day (cut at departure)
   backtest_good_buy_rise: 0.10  # good buy: the median later price is this much above the Deal
   backtest_regret_drop: 0.05  # waiting paid off: some later price fell this much below the Deal
+  # Verification (ticket 08): sources that only check Candidates live. Their prices (and Price-
+  # insight history) are Fare observations for Baselines but never a trip's current price.
+  verification_sources: ["serpapi"]
 
 models:
   flight_scanner:

@@ -1,11 +1,22 @@
-# Databricks Asset Bundle for the analytical layer (ADR-0003; setup in README.md).
+# Databricks Asset Bundle for the analytical layer (ADR-0003, ADR-0006; setup in README.md).
 #   databricks bundle deploy -t free --var warehouse_id=<id>
-# Deploys the dbt project and the medallion SQL to the workspace and defines the analytics job
-# that the verda lakehouse job starts daily (Jobs API run-now with as_of and export_date):
-#   1. bronze_silver: databricks/sql/medallion.sql on the SQL warehouse
-#   2. gold: the shared dbt models tagged `lakehouse` (baseline_observations, baselines,
-#      backtest_deals) at the run's as_of, on the same warehouse
-# Deployed and run on Free Edition: see "What has been verified" in README.md.
+# Deploys the dbt project, the medallion SQL and the price model code to the workspace and
+# defines two jobs that the verda lakehouse job starts daily (Jobs API run-now with as_of and
+# export_date):
+#   analytics (flight-scanner-analytics):
+#     1. bronze_silver: databricks/sql/medallion.sql on the SQL warehouse (merges the incremental
+#        landing export into the bronze archive; silver views)
+#     2. gold: the shared dbt models tagged `lakehouse` (baseline_observations, baselines,
+#        backtest_deals) and what they build on (the fx_rates seed, staging over silver landing)
+#        at the run's as_of, on the same warehouse
+#   price_model (flight-scanner-price-model; optional, FS_DATABRICKS_MODEL_JOB_ID on verda):
+#     1. observations: dbt builds gold.price_model_observations (every daily-minimum trip price
+#        in bronze up to as_of)
+#     2. train_evaluate: price_model/train.py on serverless compute: walk-forward training,
+#        the replay against the median Baseline, MLflow tracking, gold.price_model_evaluation,
+#        gold.price_model_expected and analytics.price_model_evaluations
+# The analytics job was deployed and run on Free Edition (see "What has been verified" in
+# README.md); the price model job and the incremental bronze merge have not run there yet.
 bundle:
   name: flight_scanner
 
@@ -13,6 +24,7 @@ sync:
   paths:
     - ../dbt
     - ./sql
+    - ./price_model
 
 variables:
   warehouse_id:
@@ -20,6 +32,9 @@ variables:
   catalog:
     description: Unity Catalog catalog holding bronze/silver/gold and the exports volume.
     default: flight_scanner
+  sensitivity_pct:
+    description: The Deal test's % below the expected price used in the model evaluation replay.
+    default: "30"
 
 targets:
   free:
@@ -59,10 +74,62 @@ resources:
             catalog: ${var.catalog}
             schema: silver
             commands:
-              - "dbt build --select tag:lakehouse --vars '{as_of: \"{{job.parameters.as_of}}\"}'"
+              - "dbt build --select +tag:lakehouse --vars '{as_of: \"{{job.parameters.as_of}}\"}'"
       environments:
         - environment_key: dbt
           spec:
             client: "2"
             dependencies:
               - "dbt-databricks>=1.10,<2"
+
+    price_model:
+      name: flight-scanner-price-model
+      max_concurrent_runs: 1
+      parameters:
+        - name: as_of
+          default: ""
+        - name: export_date
+          default: ""
+      tasks:
+        - task_key: observations
+          environment_key: dbt
+          dbt_task:
+            project_directory: ${workspace.file_path}/dbt
+            source: WORKSPACE
+            warehouse_id: ${var.warehouse_id}
+            catalog: ${var.catalog}
+            schema: silver
+            commands:
+              - "dbt run --select price_model_observations --vars '{as_of: \"{{job.parameters.as_of}}\"}'"
+        - task_key: train_evaluate
+          depends_on:
+            - task_key: observations
+          environment_key: ml
+          spark_python_task:
+            python_file: ${workspace.file_path}/databricks/price_model/train.py
+            source: WORKSPACE
+            parameters:
+              - "--catalog"
+              - ${var.catalog}
+              - "--as-of"
+              - "{{job.parameters.as_of}}"
+              - "--code-dir"
+              - ${workspace.file_path}/databricks/price_model
+              - "--experiment"
+              - /Users/${workspace.current_user.userName}/flight-scanner-price-model
+              - "--sensitivity-pct"
+              - ${var.sensitivity_pct}
+      environments:
+        - environment_key: dbt
+          spec:
+            client: "2"
+            dependencies:
+              - "dbt-databricks>=1.10,<2"
+        - environment_key: ml
+          spec:
+            client: "2"
+            # pandas, numpy and pyspark come with serverless compute; these are pinned so the
+            # model does not depend on what the base environment happens to ship
+            dependencies:
+              - "scikit-learn>=1.4,<2"
+              - "mlflow>=2.15,<4"

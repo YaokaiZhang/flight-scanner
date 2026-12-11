@@ -95,7 +95,7 @@ def deal_test(
     ) / Decimal(100)
     if watch["price_threshold_match"] == "either":
         return under or below
-    if tier in ("route", "country", "price_insight"):
+    if tier in ("model", "route", "country", "price_insight"):
         return below and (threshold is None or under)
     if tier == "provisional" and threshold is None:
         return below
@@ -197,10 +197,10 @@ def _verify(
 
 
 def judge(d: dict, live: Decimal, live_total: Decimal, insight: dict | None) -> Judgement:
-    """Judge the live price: the Candidate's route/country Baseline stays; otherwise the Price
-    insight (tier 3) replaces a provisional Baseline or the lack of one."""
+    """Judge the live price: the Candidate's model/route/country Baseline stays; otherwise the
+    Price insight (tier 3) replaces a provisional Baseline or the lack of one."""
     tier, baseline = d["baseline_tier"], d["baseline_per_adult_eur"]
-    if tier not in ("route", "country") and insight is not None:
+    if tier not in ("model", "route", "country") and insight is not None:
         tier, baseline = "price_insight", insight["median_per_adult_eur"]
     ok = deal_test(tier, baseline, live, live_total, d)
     return Judgement(
