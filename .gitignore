@@ -24,6 +24,8 @@ _site/
 *.tfstate.*
 infra/terraform/terraform.tfvars
 infra/terraform/backend.hcl
-terraform/tfplan
+# Saved plans embed the state, secrets included
+*.tfplan
+**/tfplan
 # The overlay infra/deploy.sh generates (holds a copy of .env)
 infra/k8s/.deploy/
