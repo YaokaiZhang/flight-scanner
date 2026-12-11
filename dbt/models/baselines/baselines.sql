@@ -8,8 +8,12 @@
 --   provisional: low confidence. Cross-sectional median of each trip's most recent daily-minimum
 --                price across the key's departure dates still ahead; needs >= provisional_min_trips.
 -- Keys without enough support have no row for that tier. Versions: baseline_versions.
+-- Every tier leaves out prices seen fewer than baseline_min_lead_days before departure:
+-- last-minute fares run well above a trip's norm and would push its Baseline up.
 with obs as (
     select * from {{ ref('baseline_observations') }}
+    where {{ dbt.datediff('obs_day', 'outbound_date', 'day') }}
+        >= {{ var('baseline_min_lead_days') }}
 ),
 
 as_of_day as (

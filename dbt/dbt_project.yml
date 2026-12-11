@@ -17,6 +17,10 @@ vars:
   baseline_min_observations: 20  # route/country support: daily-minimum trip prices ...
   baseline_min_days: 7  # ... spread over at least this many distinct observation days
   provisional_min_trips: 5  # provisional Baseline: trips (departure dates) in the key
+  # Prices seen fewer days than this before departure are left out of every Baseline: in the
+  # final week fares ran ~17% above the same trip's norm, flat (within ~5%) from 7 days out
+  # (Oct-Dec 2026 history), so they pushed the median up and made early fares look cheap.
+  baseline_min_lead_days: 7
   # Analytical layer (ticket 12): Baselines the lakehouse published are used for detection
   # until they are this old; then the operational recompute takes over again.
   published_baseline_max_age_days: 7

@@ -73,6 +73,28 @@ def test_three_weeks_of_normal_prices_then_a_fare_half_below_yields_a_deal(pipel
     assert alert.verification == "unverified"
 
 
+def test_prices_seen_in_the_final_week_before_departure_do_not_count_toward_a_baseline(
+    pipeline,
+):
+    pipeline.create_watch(watch(ONE_WAY_20_NOV))
+
+    def with_last_minute_fares(i: int) -> dict:
+        # Every day, besides the usual ~100 fares weeks ahead, five trips leaving 1-5 days later
+        # cost 300: they outnumber the others, so counted they would set the median.
+        day = (START + timedelta(days=i)).date()
+        late = [leg("HEL", "BCN", str(day + timedelta(days=d)), 300) for d in range(1, 6)]
+        return payload([*normal_hel_bcn(i)["prices"], *late])
+
+    collect_daily(pipeline, 8, with_last_minute_fares)
+
+    pipeline.clock.set(START + timedelta(days=8))
+    pipeline.fake.replay(payload([leg("HEL", "BCN", "2026-11-20", 50)]))
+    pipeline.run()
+
+    [alert] = pipeline.notifier.alerts
+    assert (alert.baseline_tier, alert.baseline_per_adult_eur) == ("route", 100)
+
+
 def test_twenty_observations_on_only_two_days_do_not_make_a_route_baseline(pipeline):
     pipeline.create_watch(watch(ONE_WAY_20_NOV))
     many_dates = [f"2026-11-{d:02d}" for d in range(1, 13)]  # 12 trips a day, 24 in all
