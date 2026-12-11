@@ -166,6 +166,7 @@ def test_coverage_gaps_are_demanded_route_months_without_recent_prices(db, pipel
 
 
 def test_backlog_counts_budget_skips_and_lists_every_skipped_task_with_its_reason(db, pipeline):
+    # a blocked source is not planned, so it adds no tasks to the backlog
     pipeline.create_watch(watch(["BCN", "LIS"]))
     blocked = pipeline.add_source(ReplayAdapter("blocked", pipeline.clock))
     with connect(db) as conn:
@@ -185,13 +186,9 @@ def test_backlog_counts_budget_skips_and_lists_every_skipped_task_with_its_reaso
         "skipped": 1,
         "backlog": 1,
     }
-    assert per_source["blocked"]["skipped"] == 2 and per_source["blocked"]["backlog"] == 0
+    assert "blocked" not in per_source
     reasons = sorted((t["source"], t["reason"]) for t in backlog["skipped"])
-    assert reasons == [
-        ("blocked", "source blocked: turned away"),
-        ("blocked", "source blocked: turned away"),
-        ("fake", "over the per-run budget"),
-    ]
+    assert reasons == [("fake", "over the per-run budget")]
     assert all(t["month"] == "2026-11" and t["origin"] == "HEL" for t in backlog["skipped"])
 
 
@@ -245,3 +242,28 @@ def test_check_failures_are_listed_while_active_and_kept_as_recent(db, pipeline)
     [recent] = checks["recent"]
     assert (recent["check_name"], recent["origin"]) == ("zero_rows", "HEL")
     assert at(recent["checked_at"]) == START + timedelta(minutes=30)
+
+
+def test_skipped_tasks_are_kept_two_days_and_executed_ones_fifteen(db, pipeline):
+    pipeline.create_watch(watch(["BCN", "LIS"]))
+    pipeline.set_budget("fake", per_run=1)
+    pipeline.run()
+
+    def first_plan():
+        with connect(db) as conn:
+            rows = conn.execute(
+                """SELECT t.status, count(*) AS n FROM app.scan_tasks t
+                   WHERE t.plan_id = (SELECT min(id) FROM app.scan_plans) GROUP BY t.status"""
+            ).fetchall()
+            plans = conn.execute("SELECT count(*) AS n FROM app.scan_plans").fetchone()["n"]
+        return {r["status"]: r["n"] for r in rows}, plans
+
+    assert first_plan() == ({"scanned": 1, "skipped": 1}, 1)
+
+    pipeline.clock.advance(days=3)
+    pipeline.run()
+    assert first_plan() == ({"scanned": 1}, 2)  # its skipped task is gone, the scanned one kept
+
+    pipeline.clock.advance(days=13)
+    pipeline.run()
+    assert first_plan() == ({"scanned": 1}, 2)  # the day-0 plan (16 days old) is gone entirely

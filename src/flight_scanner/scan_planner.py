@@ -18,7 +18,9 @@ Public interface:
 Optional source adapter attributes the planner honours (the airline adapters set them):
   default_budget   Budget used when FS_SCAN_BUDGETS does not name the source
   rescan_after     timedelta: a route-month scanned more recently is skipped ("scanned < N h ago")
-A source that disabled itself after being blocked (`source_health`) has all its tasks skipped.
+A source that disabled itself after being blocked (`source_health`) is not planned at all: its
+block (`app.source_blocks`) already says why nothing is scanned, and a skipped row per task, every
+run, said nothing more.
 
 Demand per slot: the outbound leg (origin -> destination in the outbound month, also asking for
 Round-trip prices when the slot has a return) and, for round trips, the return leg (destination
@@ -58,7 +60,12 @@ STALE_AFTER = timedelta(hours=24)
 # how far back the last scan of a task is looked up: staleness is 1 past STALE_AFTER, so it
 # must cover STALE_AFTER and every source's rescan_after
 LAST_SCAN_HORIZON = 2 * STALE_AFTER
-KEEP_PLANS_FOR = timedelta(days=30)
+# Retention. Plans (and, by cascade, their tasks) outlive the longest look-back that reads executed
+# tasks (data_quality.ZERO_ROWS_HORIZON, 14 days) by a day, so no check finds its window cut short.
+# Skipped tasks are most rows and only answer "why was X not scanned just now?" (the latest plan,
+# in the API and on the data-health page), so they go after KEEP_SKIPPED_FOR.
+KEEP_PLANS_FOR = timedelta(days=15)
+KEEP_SKIPPED_FOR = timedelta(days=2)
 
 RouteMonth = tuple[str, str, date]  # (origin, destination airport, first day of month)
 
@@ -345,6 +352,11 @@ def plan(
 ) -> int:
     """Record this run's scan plan; returns its id."""
     conn.execute("DELETE FROM app.scan_plans WHERE planned_at < %s", (now - KEEP_PLANS_FOR,))
+    conn.execute(  # walks the scan_tasks_skipped partial index: only the skipped rows still kept
+        """DELETE FROM app.scan_tasks t USING app.scan_plans p
+           WHERE t.plan_id = p.id AND t.status = 'skipped' AND p.planned_at < %s""",
+        (now - KEEP_SKIPPED_FOR,),
+    )
     signals = Signals.load(conn, now)
     used_today = _used_today(conn, now)
     blocked = source_health.blocks(conn)
@@ -355,7 +367,8 @@ def plan(
     for source in sources:
         budget = budgets.get(source.name) or getattr(source, "default_budget", Budget())
         rescan_after: timedelta | None = getattr(source, "rescan_after", None)
-        block = blocked.get(source.name)
+        if source.name in blocked:
+            continue
         per_run = budget.per_run
         per_day = (
             None if budget.per_day is None else budget.per_day - used_today.get(source.name, 0)
@@ -372,9 +385,7 @@ def plan(
             cost = len(requests)
             status, reason = "scheduled", None
             last = signals.last_scans.get((source.name, task.origin, task.destination, task.month))
-            if block is not None:
-                status, reason = "skipped", f"source blocked: {block.reason}"
-            elif rescan_after is not None and last is not None and now - last < rescan_after:
+            if rescan_after is not None and last is not None and now - last < rescan_after:
                 hours = rescan_after / timedelta(hours=1)
                 status, reason = "skipped", f"scanned less than {hours:g} h ago"
             elif per_run is not None and cost > per_run:

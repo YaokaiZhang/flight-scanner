@@ -10,9 +10,9 @@
                 round trips) and those with no Fare observation of a departure in that month
                 within COVERAGE_WINDOW (the gaps)
 - backlog       the latest scan plan per source (tasks scheduled / scanned / failed / skipped);
-                `backlog` = skipped over a budget or quota (blocked sources and recently scanned
-                route-months are skipped too, but are not waiting for budget), plus every
-                skipped task with its reason
+                `backlog` = skipped over a budget or quota (recently scanned route-months are
+                skipped too, but are not waiting for budget; a blocked source is not planned at
+                all), plus every skipped task with its reason
 - verification  live calls spent per Verification source this Helsinki day and month, against
                 the configured quota, and the month's outcomes and reasons
 - checks        the data-quality gates in force (`data_quality.gates`) and the failures of the

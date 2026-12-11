@@ -134,9 +134,7 @@ def test_a_blocked_airline_source_disables_itself_and_the_others_keep_alerting(p
     pipeline.clock.advance(hours=3)
     pipeline.run()
     assert len(transport.calls) == 1  # disabled: never asked again, nothing worked around
-    skipped = tasks(api, source="ryanair")
-    assert {t["status"] for t in skipped} == {"skipped"}
-    assert all("blocked" in t["reason"] for t in skipped)
+    assert tasks(api, source="ryanair") == []  # a blocked source is not planned at all
 
     with connect(pipeline.db) as conn:  # the owner re-enables it (python -m flight_scanner unblock)
         assert source_health.unblock(conn, "ryanair")
