@@ -8,7 +8,9 @@ seeds:
       answers in another currency. Refresh before relying on them; a currency missing here is
       dropped from staging (and warned about by the landing source tests).
     config:
-      column_types: {currency: text, eur_per_unit: "numeric(18, 8)"}
+      # currency is left to inference (text on Postgres, string on Databricks, which has no
+      # TEXT type)
+      column_types: {eur_per_unit: "numeric(18, 8)"}
     columns:
       - name: currency
         data_tests: [not_null, unique]

@@ -110,3 +110,12 @@ def test_the_bundle_builds_what_the_fake_builds_and_defines_the_price_model_job(
     assert "./price_model" in bundle["sync"]["paths"]
     params = {p["name"] for p in jobs["price_model"]["parameters"]}
     assert params == {"as_of", "export_date"}  # what verda's run-now sends
+
+
+def test_seed_column_types_are_databricks_types():
+    """Databricks has no TEXT type: a seed declaring one fails `dbt seed` on the warehouse."""
+    for path in (REPO / "dbt" / "seeds").glob("*.yml"):
+        for seed in yaml.safe_load(path.read_text()).get("seeds", []):
+            types = (seed.get("config") or {}).get("column_types") or {}
+            bad = {c: t for c, t in types.items() if re.search(r"\btext\b", str(t), re.I)}
+            assert not bad, f"{seed['name']}: {bad}"
