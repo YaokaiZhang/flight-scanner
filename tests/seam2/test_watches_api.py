@@ -1,15 +1,21 @@
 """Seam 2: the HTTP API, exercised with an HTTP client against real Postgres."""
 
+from datetime import timedelta
+
 import pytest
 from fastapi.testclient import TestClient
 
 from flight_scanner.api import create_app
+from flight_scanner.clock import SystemClock, today
+
+# The API runs on the system clock, so the departure is relative to it: a fixed date expires.
+DEPARTURE = (today(SystemClock()) + timedelta(days=60)).isoformat()
 
 HEL_BCN = {
     "name": "Barcelona weekend",
     "origins": {"include": [{"kind": "airport", "code": "HEL"}]},
     "destinations": {"include": [{"kind": "airport", "code": "BCN"}]},
-    "trip_pattern": {"preset": "one_way_fixed", "departure": "2026-11-14"},
+    "trip_pattern": {"preset": "one_way_fixed", "departure": DEPARTURE},
     "adults": 1,
     "price_threshold": {"amount_eur": 120, "basis": "total"},
 }
@@ -33,7 +39,7 @@ def test_create_then_read_a_watch(api):
     got = fetched.json()
     assert got["origins"] == {"include": [{"kind": "airport", "code": "HEL"}], "exclude": []}
     assert got["destinations"]["include"] == [{"kind": "airport", "code": "BCN"}]
-    assert got["trip_pattern"] == {"preset": "one_way_fixed", "departure": "2026-11-14"}
+    assert got["trip_pattern"] == {"preset": "one_way_fixed", "departure": DEPARTURE}
     assert got["adults"] == 1
     assert got["price_threshold"] == {"amount_eur": 120.0, "basis": "total", "match": "both"}
 

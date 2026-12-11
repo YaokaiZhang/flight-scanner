@@ -512,12 +512,16 @@ def _execute(
     runtime: Runtime, job_name: str, instance: dg.DagsterInstance | None
 ) -> dg.ExecuteInProcessResult:
     defs = build_definitions(runtime)
-    job = defs.resolve_job_def(job_name)
-    if instance is None:
-        tmp = runtime.work_dir / "dagster"
-        tmp.mkdir(parents=True, exist_ok=True)
-        instance = dg.DagsterInstance.ephemeral(tempdir=str(tmp))
-    return job.execute_in_process(instance=instance)
+    if instance is not None:
+        return defs.resolve_job_def(job_name).execute_in_process(instance=instance)
+    tmp = runtime.work_dir / "dagster"
+    tmp.mkdir(parents=True, exist_ok=True)
+    # Resolve the job inside the entered instance: entering makes its defs state storage the
+    # current one, which Dagster reads while it builds the repository. Otherwise it reads
+    # whatever an earlier, already collected instance left in that context variable and fails
+    # with "Attempted to resolve undefined DagsterInstance weakref".
+    with dg.DagsterInstance.ephemeral(tempdir=str(tmp)) as ephemeral:
+        return defs.resolve_job_def(job_name).execute_in_process(instance=ephemeral)
 
 
 def run_once(

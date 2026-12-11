@@ -25,8 +25,11 @@ def tick(*statuses: dg.DagsterRunStatus) -> list[dg.RunRequest]:
                 job_name="scan", run_id=f"r{i}", status=status, remote_job_origin=ORIGIN
             )
             instance.add_run(run)
-        context = dg.build_schedule_context(instance=instance)
-        return scan_schedule(JOB).evaluate_tick(context).run_requests or []
+        # Close the context before the instance. Its context.instance is a second instance it
+        # enters from the ref; left open, that one exits only when garbage collected, after the
+        # outer one, and puts the dead outer instance's defs state storage back as the current.
+        with dg.build_schedule_context(instance=instance) as context:
+            return scan_schedule(JOB).evaluate_tick(context).run_requests or []
 
 
 def test_an_idle_slot_gets_a_scan():

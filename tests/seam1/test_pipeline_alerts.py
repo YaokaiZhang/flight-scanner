@@ -238,9 +238,22 @@ def test_a_scan_reports_landing_freshness_and_stale_data_does_not_stop_it(pipeli
 
 
 def test_prices_that_just_landed_are_fresh(db, tmp_path, dbt_parse_dir):
-    pipeline = PipelineHarness(db, tmp_path, datetime.now(UTC), dbt_parse_dir)
+    now = datetime.now(UTC)
+    pipeline = PipelineHarness(db, tmp_path, now, dbt_parse_dir)
+    # Freshness is judged on the real clock, so the trip is relative to it (a fixed date expires).
+    out, back = now.date() + timedelta(days=60), now.date() + timedelta(days=63)
     pipeline.run_dbt_data_tests()
-    pipeline.create_watch(WATCH)
-    pipeline.fake.replay(PAYLOAD)
+    pipeline.create_watch(
+        {**WATCH, "trip_pattern": {**WATCH["trip_pattern"], "departure": out.isoformat()}}
+    )
+    pipeline.fake.replay(
+        {
+            **PAYLOAD,
+            "prices": [
+                {**PAYLOAD["prices"][0], "depart_date": out.isoformat()},
+                {**PAYLOAD["prices"][1], "depart_date": back.isoformat()},
+            ],
+        }
+    )
 
     assert statuses(freshness_check(pipeline.run()))["leg_prices"] == "pass"

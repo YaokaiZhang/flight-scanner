@@ -1,3 +1,4 @@
+import gc
 import os
 import shutil
 import tempfile
@@ -47,3 +48,22 @@ def db(postgres) -> DbSettings:
 def dbt_parse_dir(tmp_path_factory) -> Path:
     """dbt's parse state, shared by every test's pipeline: only the first build parses fully."""
     return tmp_path_factory.mktemp("dbt-parse")
+
+
+@pytest.fixture(autouse=True)
+def _no_leaked_dagster_state_storage():
+    """Fail the test that leaves a Dagster instance's defs state storage set after it ends.
+
+    Dagster keeps the current storage in a context variable that entering an instance sets.
+    One left behind outlives its instance, and every later scan in the same worker then fails
+    with "Attempted to resolve undefined DagsterInstance weakref" (CI, Nov-Dec 2026)."""
+    from dagster._core.storage.defs_state.base import DefsStateStorage, _current_storage
+
+    yield
+    # An instance entered by an object nobody closed exits only when that object is collected:
+    # collect now, so the leak fails this test, not whichever later one the collector runs in.
+    gc.collect()
+    leaked = DefsStateStorage.get()
+    if leaked is not None:
+        _current_storage.set(None)  # don't let it break the next test too
+        pytest.fail(f"this test left a Dagster defs state storage set: {leaked!r}")

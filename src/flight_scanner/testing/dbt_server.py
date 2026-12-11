@@ -142,5 +142,9 @@ if __name__ == "__main__":
     try:
         serve(sys.argv[1])
     except BaseException:
+        # Write the reason before the marker: a waiting client reads the log as soon as the
+        # marker exists, and a traceback left to `raise` could reach the log after it.
+        traceback.print_exc()
+        sys.stderr.flush()
         Path(sys.argv[2]).touch()
-        raise
+        sys.exit(1)
