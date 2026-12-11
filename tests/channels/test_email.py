@@ -10,6 +10,7 @@ from aiosmtpd.smtp import AuthResult, LoginPassword
 
 from flight_scanner.config import Settings
 from flight_scanner.notify.base import DigestMessage
+from flight_scanner.notify.content import lines
 from flight_scanner.notify.registry import build_notifiers
 
 
@@ -86,6 +87,7 @@ def test_email_alert_is_sent_over_smtp_with_full_deal_details(smtp, round_trip_a
         "Sat 14 Nov 2026 → Thu 19 Nov 2026 · 5 nights",
         "€118 per adult · €236 total for 2 adults",
         "44.9% below Baseline €214 (route)",
+        "Very unusual for this route (prices normally vary by about ±€30)",
         "airBaltic, Ryanair · 1 stop · 15 h 25 min",
         "2 separate tickets",
         "Verified: checked live.",
@@ -93,6 +95,23 @@ def test_email_alert_is_sent_over_smtp_with_full_deal_details(smtp, round_trip_a
     ]
     html = msg.get_body(("html",)).get_content()
     assert 'href="https://example.test/book?trip=HEL-HRG&amp;a=1&amp;b=2"' in html
+
+
+@pytest.mark.parametrize(
+    ("mad_eur", "line"),
+    [
+        (30.0, "Very unusual for this route (prices normally vary by about ±€30)"),
+        (40.0, "Unusual for this route (prices normally vary by about ±€40)"),
+        (80.0, "A bit low for this route (prices normally vary by about ±€80)"),
+        (120.5, "Within this route's normal swings (prices normally vary by about ±€120.50)"),
+        (None, None),
+    ],
+)
+def test_alert_says_how_unusual_the_price_is_for_the_route(round_trip_alert, mad_eur, line):
+    """€118 against a €214 Baseline is €96 under it: 3.2, 2.4, 1.2 and 0.8 MADs."""
+    out = lines(replace(round_trip_alert, baseline_mad_eur=mad_eur))
+    swing = [x for x in out if "normally vary" in x]
+    assert swing == ([line] if line else [])
 
 
 def test_email_delivery_failure_raises(smtp, round_trip_alert):

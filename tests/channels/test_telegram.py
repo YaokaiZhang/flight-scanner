@@ -43,6 +43,7 @@ def test_telegram_alert_carries_deal_details_a_booking_link_and_rating_buttons(
         "Sat 14 Nov 2026 → Thu 19 Nov 2026 · 5 nights",
         "€118 per adult · €236 total for 2 adults",
         "44.9% below Baseline €214 (route)",
+        "Very unusual for this route (prices normally vary by about ±€30)",
         "airBaltic, Ryanair · 1 stop · 15 h 25 min",
         "2 separate tickets",
         "Verified: checked live.",

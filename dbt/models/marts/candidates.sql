@@ -57,7 +57,7 @@ baselines as (
 tiers as (
     select
         s.watch_id, s.origin, s.destination, s.outbound_date, s.return_date,
-        b.tier, b.median_per_adult_eur, b.method, b.computed_at,
+        b.tier, b.median_per_adult_eur, b.mad_eur, b.method, b.computed_at,
         b.observations, b.observation_days
     from priced_slots as s
     inner join baselines as b
@@ -71,7 +71,7 @@ tiers as (
     union all
     select
         s.watch_id, s.origin, s.destination, s.outbound_date, s.return_date,
-        i.tier, i.median_per_adult_eur, i.method, i.computed_at,
+        i.tier, i.median_per_adult_eur, i.mad_eur, i.method, i.computed_at,
         i.observations, i.observation_days
     from priced_slots as s
     inner join {{ ref('price_insights') }} as i
@@ -101,6 +101,7 @@ judged as (
         ) as tier_rank
     from priced_slots as s
     left join tiers as b
+        b.mad_eur as baseline_mad_eur,
         on b.watch_id = s.watch_id
         and b.origin = s.origin
         and b.destination = s.destination
@@ -145,7 +146,9 @@ select
     baseline_method,
     baseline_computed_at,
     baseline_observations,
-    baseline_observation_days
+    baseline_observation_days,
+    -- reported in the Alert (how many MADs below the Baseline); not part of the Deal test
+    baseline_mad_eur
 from tested
 where case
     when price_threshold_match = 'either' then under_threshold or coalesce(below_baseline, false)

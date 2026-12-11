@@ -30,5 +30,6 @@ def round_trip_alert() -> AlertMessage:
         ticketing="separate_tickets",
         separate_tickets=True,
         baseline_per_adult_eur=214.0,
+        baseline_mad_eur=30.0,
         alert_id=41,
     )

@@ -43,6 +43,7 @@ class AlertMessage:
     travel_minutes: int | None = None  # all legs together
     separate_tickets: bool = False
     baseline_per_adult_eur: float | None = None
+    baseline_mad_eur: float | None = None  # the Baseline's usual spread (median absolute deviation)
     alert_id: int | None = None  # the app.alerts row this delivery is recorded as
     deal_context: str | None = None  # why it might be cheap (web research; ticket 14)
     # why it is Unverified: budget_exhausted | no_verifier | verifier_error (ticket 08)
@@ -54,6 +55,16 @@ class AlertMessage:
         if self.baseline_per_adult_eur is None:
             return None
         return pct_below_baseline(self.price_per_adult_eur, self.baseline_per_adult_eur)
+
+    @property
+    def mads_below_baseline(self) -> float | None:
+        """How unusual the price is for the route: (Baseline - price) / MAD, one decimal.
+
+        Reported only; whether it is a Deal is still the percentage test."""
+        if not self.baseline_per_adult_eur or not self.baseline_mad_eur:
+            return None
+        gap = self.baseline_per_adult_eur - self.price_per_adult_eur
+        return round(gap / self.baseline_mad_eur, 1)
 
 
 def pct_below_baseline(price_per_adult_eur: float, baseline_per_adult_eur: float) -> float | None:

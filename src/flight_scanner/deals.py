@@ -68,13 +68,13 @@ def record_deals(conn: psycopg.Connection, now: datetime) -> int:
                    alert_round, alert_price_total_eur, alert_due_at, airlines, stops,
                    travel_minutes, separate_tickets, booking_url, baseline_per_adult_eur,
                    baseline_method, baseline_computed_at, baseline_observations,
-                   baseline_observation_days)
+                   baseline_observation_days, baseline_mad_eur)
                SELECT watch_id, origin, destination, outbound_date, return_date,
                    price_per_adult_eur, price_total_eur, adults, source, observed_at,
                    ticketing, 'unverified', baseline_tier, %(now)s, %(now)s, 1,
                    price_total_eur, %(now)s, airlines, stops, travel_minutes, separate_tickets,
                    booking_url, baseline_per_adult_eur, baseline_method, baseline_computed_at,
-                   baseline_observations, baseline_observation_days
+                   baseline_observations, baseline_observation_days, baseline_mad_eur
                FROM marts.candidates
                ON CONFLICT {_DEDUP_KEY} DO UPDATE SET
                    price_per_adult_eur = excluded.price_per_adult_eur,
@@ -94,6 +94,7 @@ def record_deals(conn: psycopg.Connection, now: datetime) -> int:
                    baseline_computed_at = excluded.baseline_computed_at,
                    baseline_observations = excluded.baseline_observations,
                    baseline_observation_days = excluded.baseline_observation_days,
+                   baseline_mad_eur = excluded.baseline_mad_eur,
                    last_seen_at = %(now)s,
                    absent_since = NULL,
                    alert_round = d.alert_round + CASE WHEN {_ROUND_DUE} THEN 1 ELSE 0 END,
@@ -143,6 +144,7 @@ def _message(d: dict, alert_id: int | None = None) -> AlertMessage:
         travel_minutes=d["travel_minutes"],
         separate_tickets=d["separate_tickets"],
         baseline_per_adult_eur=_num(d["baseline_per_adult_eur"]),
+        baseline_mad_eur=_num(d.get("baseline_mad_eur")),
         alert_id=alert_id,
         deal_context=d["deal_context"],
     )

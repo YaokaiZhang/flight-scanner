@@ -75,3 +75,8 @@ models:
           - accepted_values:
               arguments:
                 values: [route, country, price_insight, provisional]
+      - name: baseline_mad_eur
+        description: >
+          Spread (median absolute deviation, EUR per adult) of the Baseline the trip was judged
+          against; the Alert reports how many of these the price is below the Baseline. Not part
+          of the Deal test. Null when there is no Baseline or it has no spread.

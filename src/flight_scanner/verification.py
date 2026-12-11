@@ -249,6 +249,7 @@ def _insight(conn: psycopg.Connection, payload_id: int, trip: VerificationTrip) 
         return None
     return {
         "median_per_adult_eur": ((row["low"] + row["high"]) / 2).quantize(CENT, ROUND_HALF_UP),
+        "mad_eur": ((row["high"] - row["low"]) / 2).quantize(CENT, ROUND_HALF_UP),
         "method": "typical_price_range",
         "computed_at": row["observed_at"],
         "observations": row["history_points"],
@@ -294,7 +295,8 @@ def _record(
                        baseline_per_adult_eur = %(median_per_adult_eur)s,
                        baseline_method = %(method)s, baseline_computed_at = %(computed_at)s,
                        baseline_observations = %(observations)s,
-                       baseline_observation_days = %(observations)s
+                       baseline_observation_days = %(observations)s,
+                       baseline_mad_eur = %(mad_eur)s
                    WHERE id = %(id)s""",
                 {**rejudged, "id": d["id"]},
             )

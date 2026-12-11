@@ -80,6 +80,21 @@ def subject(a: AlertMessage) -> str:
     )
 
 
+def _unusualness(mads: float) -> str:
+    """How far outside the route's normal swings the price is, in words (from MADs below)."""
+    if mads >= 3:
+        return "Very unusual for this route"
+    if mads >= 2:
+        return "Unusual for this route"
+    if mads >= 1:
+        return "A bit low for this route"
+    return "Within this route's normal swings"
+
+
+def _swing(a: AlertMessage) -> str:
+    return f"(prices normally vary by about ±{eur(a.baseline_mad_eur)})"
+
+
 def lines(a: AlertMessage) -> list[str]:
     out = [a.watch_name, f"{full_place(a.origin)} → {full_place(a.destination)}"]
     if a.return_date:
@@ -99,6 +114,8 @@ def lines(a: AlertMessage) -> list[str]:
             f"{a.pct_below_baseline:g}% below Baseline {eur(a.baseline_per_adult_eur)}"
             + (f" ({a.baseline_tier})" if a.baseline_tier else "")
         )
+    if a.mads_below_baseline is not None:
+        out.append(f"{_unusualness(a.mads_below_baseline)} {_swing(a)}")
     flight = [
         p
         for p in (
