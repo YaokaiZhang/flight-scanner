@@ -19,7 +19,8 @@ and a backtest. That is what runs in production. Everything else is optional and
 default. I built those parts to learn the tools, not because a price alert needs them:
 
 - Kubernetes deployments (OpenShift, and AKS with Terraform) and an Apptainer mode
-- A Databricks copy of the analytics layer
+- Databricks: the long-term price archive, and an experimental price model that reaches
+  detection only if it beats the median Baseline in the backtest (off by default, ADR 0006)
 - Two Claude features: a "why is this cheap?" line on Deals and a chat assistant for Watches
 
 ## How it works
@@ -51,24 +52,29 @@ sources ──► landing (raw payloads + parsed rows) ──► dbt: staging �
   nothing for 2 hours, which also catches a stuck queue. Both sensors need the Dagster daemon.
 - Architecture decisions are in [docs/adr/](docs/adr/): Round trips composed from Leg prices,
   free cached-first sources with budgeted Verification, the operational loop on one server
-  with an optional Databricks copy of the analytics, and the Kubernetes deployments (learning
-  exercises).
+  with Databricks as the price archive and model lab, and the Kubernetes deployments
+  (learning exercises).
 
 ## Results so far
 
 From Oct 27 to Dec 10, 2026, on one server with 2 Watches: about 3.7 million round-trip price
-rows collected and 146 Deals alerted. The backtest judges a Deal a **real dip** if a later
-price for the same trip climbed at least halfway back to the Baseline. **68 of 103 judged
-Deals were real dips (66%)**; 35 stayed low.
+rows collected and 147 Deals alerted. The backtest asks whether booking when the Alert came was
+the right call. A Deal is a **good buy** if, over the next 14 days, the trip's typical price was
+at least 10% higher and never more than 5% lower.
 
-| Trip | Deal | Baseline | Highest later | Outcome |
-| --- | --- | --- | --- | --- |
-| HEL–BGY, Nov 18–21 | €100 | €249 | €294 | real dip |
-| HEL–ALC, Dec 14–16 | €129 | €316 | €259 | real dip |
-| TLL–VCE, Dec 13–17 | €95 | €136 | €95 | stayed low |
+| Verdict | Deals | Median saved per adult |
+| --- | --- | --- |
+| Good buy | 45 | €27 |
+| Waiting would have paid off | 21 | €2.50 (regret €9) |
+| No gain | 18 | €0.50 |
 
-Treat 66% as a first check. The sample is small and almost all from one Watch, and the label
-is lenient: fares rise towards departure anyway, so some real dips are just that.
+**45 of 84 judged Deals were good buys (54%)**, and booking at Alert time saved a median €16
+per adult. The rest are too recent or had too few later prices. The sample is small and almost
+all from one Watch, so treat this as a first check.
+
+Days to departure hardly matter, except in the final week, when fares ran about 17% above the
+same trip's norm. Those prices are left out of Baselines, so they don't make early fares look
+cheap.
 
 ## Quick start
 
