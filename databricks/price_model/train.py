@@ -14,7 +14,11 @@ gold.price_model_observations (every daily-minimum trip price up to as_of):
    the next days' trip groups of the current Watch slots;
 3. track the run in MLflow: parameters, holdout MAE / MdAPE, each rule's alerts per week,
    good-buy rate, median saved and regret, the model artifact, its vocabulary and the labelled
-   would-be Alerts;
+   would-be Alerts; and the comparison (price_model.compare): the good-buy-rate difference at
+   the default sensitivity and at equal alert volume with bootstrap intervals by trip and by
+   week, the overlap of the two rules' alerts, week-by-week rates and the median Baseline's
+   own prediction error (metrics prefixed default_ / equal_volume_ / median_, and
+   comparison.json). The gold tables and the gate are unchanged;
 4. write gold.price_model_evaluation (this run, one row per rule), gold.price_model_expected
    (trip group x valid_on) and append analytics.price_model_evaluations (the history).
 
@@ -71,6 +75,33 @@ def _money(v) -> Decimal | None:
     return None if v is None else Decimal(str(v)).quantize(Decimal("0.01"))
 
 
+def _comparison_metrics(comparison: dict) -> dict[str, float]:
+    """Flat MLflow metrics from price_model.compare (empty without scored rows)."""
+    out: dict[str, float] = {}
+    for setting in ("default", "equal_volume"):
+        c = comparison.get(setting)
+        if not c:
+            continue
+        out[f"{setting}_model_sensitivity_pct"] = c["model_sensitivity_pct"]
+        for rule in ("median", "model"):
+            for k in ("alerts", "labelled", "good_buy_rate", "waiting_paid_off_rate"):
+                if c[rule][k] is not None:
+                    out[f"{setting}_{rule}_{k}"] = c[rule][k]
+        for rate in ("good_buy_rate", "waiting_paid_off_rate"):
+            if c.get(f"{rate}_diff") is None:
+                continue
+            out[f"{setting}_{rate}_diff"] = c[f"{rate}_diff"]
+            for unit in ("trip", "week"):
+                lo, hi = c[f"{rate}_diff_ci_{unit}"]
+                out[f"{setting}_{rate}_diff_ci_{unit}_lo"] = lo
+                out[f"{setting}_{rate}_diff_ci_{unit}_hi"] = hi
+    error = comparison.get("prediction_error") or {}
+    for k in ("median_mae_eur", "median_mdape"):
+        if error.get(k) is not None:
+            out[k] = error[k]
+    return {k: float(v) for k, v in out.items()}
+
+
 def main(argv: list[str] | None = None) -> None:
     args = _args(argv)
     sys.path.insert(0, args.code_dir)
@@ -89,7 +120,7 @@ def main(argv: list[str] | None = None) -> None:
 
     def make_regressor():
         return HistGradientBoostingRegressor(
-            categorical_features=[f in pm.CATEGORICAL for f in pm.FEATURES],
+            categorical_features=[f in pm.CATEGORICAL for f in pm.feature_names(params)],
             max_iter=300,
             learning_rate=0.05,
             l2_regularization=1.0,
@@ -134,6 +165,9 @@ def main(argv: list[str] | None = None) -> None:
             mlflow.log_metric("holdout_mae_eur", evaluation.holdout_mae_eur)
             mlflow.log_metric("holdout_mdape", evaluation.holdout_mdape)
         mlflow.log_metric("scored_rows", evaluation.scored_rows)
+        for name, value in _comparison_metrics(evaluation.comparison).items():
+            mlflow.log_metric(name, value)
+        mlflow.log_dict(evaluation.comparison, "comparison.json")
         mlflow.log_text(evaluation.alerts.to_csv(index=False), "would_be_alerts.csv")
         mlflow.log_text(json.dumps(evaluation.rows, default=str, indent=2), "evaluation.json")
 

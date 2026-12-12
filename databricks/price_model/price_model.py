@@ -15,9 +15,19 @@ departure (with a final-week flag: fares seen 0-6 days out ran ~17% above the tr
 departure weekday and month. exp(prediction) is the expected (normal) price: the median of a
 log-normal price, the counterpart of the median Baseline.
 
+History features (Params.history_features, off by default): the trip group's own recent daily
+prices (the trip group, PUBLISH_KEY, is what is published and what detection looks up), how
+long and how often it has been seen, and its route's recent price level and drift (HISTORY).
+They halve the prediction error, but in the replay of December 2026 they lowered the good-buy
+rate at equal alert volume: a reference that follows the trip's recent price stops flagging
+prices that are low against the trip's normal level, and those are the ones that rose again.
+They stay available to re-test as history grows.
+
 No leakage: every prediction used in the evaluation comes from a model fitted only on
-observation days before the scored day (walk-forward, refitted every `refit_days`); the median
-Baseline of a scored day is recomputed from the days before it, as baselines.sql does.
+observation days before the scored day (walk-forward, refitted every `refit_days`); history
+features of a row observed on day D use only observations of days before D (the job scores
+once a day, before that day's scans, so nothing of day D is known when it publishes); the
+median Baseline of a scored day is recomputed from the days before it, as baselines.sql does.
 
 Evaluation (the deciding step): on each scored day, every trip that has both a median Baseline
 (route, else country tier) and a model prediction is judged by the same Deal test, price at
@@ -27,12 +37,20 @@ the trip's later daily prices over the next `horizon_days` (cut at departure; at
 `min_later_days` of them): good_buy when their median is >= price x (1 + good_buy_rise) and
 their lowest >= price x (1 - regret_drop); waiting_paid_off when the lowest is below that;
 no_gain otherwise. The same definitions as the dbt backtest (backtest_* vars).
+
+Comparison (`compare`): at one sensitivity the two rules raise different numbers of alerts, and
+a rule that alerts less often can look better just by being pickier. So the model's
+sensitivity is also tuned until it raises as many alerts as the median rule (equal volume).
+The difference of good-buy rates gets bootstrap confidence intervals that resample whole trips,
+and whole weeks, because alerts of one trip or one week are not independent. Alongside: the
+alerts both rules raise and those only one raises, week-by-week rates, and the prediction error
+of the model and of the median Baseline taken as a prediction, on the same scored rows.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from typing import Any, Protocol
 
@@ -43,8 +61,25 @@ TRIP = ["origin", "destination", "outbound_date", "return_date"]
 CATEGORICAL = ["origin_city", "destination", "destination_country", "stay_bucket"]
 NUMERIC = ["lead_days", "final_week", "departure_weekday", "departure_month_number", "one_way"]
 FEATURES = CATEGORICAL + NUMERIC
+# With Params.history_features: from observations of earlier days only (with_history). Log
+# prices are log EUR per adult.
+HISTORY = [
+    "group_last",  # the trip group's median log price on the last day it was seen
+    "group_recent",  # the mean of its last three daily median log prices
+    "group_low",  # its lowest log price so far
+    "group_change",  # its last daily median log price minus the one before
+    "group_days",  # the number of days it has been seen on
+    "group_age_days",  # days since it was first seen
+    "group_gap_days",  # days since it was last seen
+    "route_recent",  # the route's median daily log price over the 7 days before
+    "route_drift",  # that minus the same over the 28 days before
+]
 FINAL_WEEK_DAYS = 6  # leads of 0-6 days: the final week before departure
 PUBLISH_KEY = ["origin_city", "destination", "outbound_date", "stay_bucket"]
+GROUP = PUBLISH_KEY  # history is kept per trip group: expected prices are published per group
+ROUTE = ["origin_city", "destination", "stay_bucket"]
+ROUTE_RECENT_DAYS = 7
+ROUTE_LONG_DAYS = 28
 
 
 class Regressor(Protocol):
@@ -68,9 +103,17 @@ class Params:
     baseline_min_lead_days: int = 7
     publish_days: int = 2  # expected prices published for today and the next days
     max_categories: int = 254  # per categorical feature (HistGradientBoosting's limit)
+    history_features: bool = False  # add HISTORY to the features (see the module docstring)
+    bootstrap_samples: int = 2000  # compare: resamples for the confidence intervals
+    bootstrap_seed: int = 0
 
 
 DEFAULT_PARAMS = Params()
+
+
+def feature_names(params: Params) -> list[str]:
+    """The model's input columns, in order."""
+    return FEATURES + HISTORY if params.history_features else list(FEATURES)
 
 
 # --- data and features ------------------------------------------------------------------------
@@ -102,9 +145,113 @@ class Vocabulary:
         return cls(codes)
 
 
-def features(df: pd.DataFrame, vocab: Vocabulary) -> pd.DataFrame:
+def with_history(rows: pd.DataFrame, history: pd.DataFrame) -> pd.DataFrame:
+    """`rows` (GROUP columns and obs_day) with the HISTORY columns, each computed only from the
+    observations in `history` (prepared) of days before the row's obs_day. Missing when there
+    are none: a trip group never seen before, a route without prices in the window."""
+    out = rows.copy()
+    for c in HISTORY:
+        out[c] = np.nan
+    if out.empty or history.empty:
+        return out
+    keys = list(dict.fromkeys([*GROUP, *ROUTE]))
+    h = history[[*keys, "obs_day", "price_per_adult_eur"]]
+    h = h.assign(log_price=np.log(h["price_per_adult_eur"].astype(float)))
+    left = out[[*keys, "obs_day"]].copy()
+    left["_row"] = np.arange(len(left))
+
+    group = _group_state(h)
+    merged = pd.merge_asof(
+        _keyed(left, GROUP).sort_values("obs_day", kind="stable"),
+        _keyed(group, GROUP).sort_values("obs_day", kind="stable"),
+        on="obs_day",
+        by=GROUP,
+        allow_exact_matches=False,  # strictly earlier days
+    ).sort_values("_row")
+    for c in ("group_last", "group_recent", "group_low", "group_change", "group_days"):
+        out[c] = merged[c].to_numpy(dtype=float)
+    out["group_age_days"] = (merged["obs_day"] - merged["first_day"]).dt.days.to_numpy(float)
+    out["group_gap_days"] = (merged["obs_day"] - merged["last_day"]).dt.days.to_numpy(float)
+
+    left["state_day"] = left["obs_day"] - pd.Timedelta(days=1)  # the state of the day before
+    route = _route_state(h, last_day=left["state_day"].max())
+    joined = (
+        _keyed(left, ROUTE)
+        .merge(_keyed(route, ROUTE), on=[*ROUTE, "state_day"], how="left")
+        .sort_values("_row")
+    )
+    out["route_recent"] = joined["route_recent"].to_numpy(dtype=float)
+    out["route_drift"] = joined["route_drift"].to_numpy(dtype=float)
+    return out
+
+
+def _keyed(df: pd.DataFrame, key: list[str]) -> pd.DataFrame:
+    """Join keys in one type: text, and day timestamps in nanoseconds."""
+    df = df.copy()
+    for c in key:
+        if c == "outbound_date":
+            df[c] = pd.to_datetime(df[c]).astype("datetime64[ns]")
+        else:
+            df[c] = df[c].astype(str)
+    for c in ("obs_day", "state_day"):
+        if c in df:
+            df[c] = pd.to_datetime(df[c]).astype("datetime64[ns]")
+    return df
+
+
+def _group_state(h: pd.DataFrame) -> pd.DataFrame:
+    """Per trip group and day it was seen: its history up to and including that day."""
+    daily = (
+        h.groupby([*GROUP, "obs_day"], dropna=False)["log_price"]
+        .agg(["median", "min"])
+        .reset_index()
+        .sort_values([*GROUP, "obs_day"], kind="stable")
+        .reset_index(drop=True)
+    )
+    g = daily.groupby(GROUP, dropna=False, sort=False)
+    prev1, prev2 = g["median"].shift(1), g["median"].shift(2)
+    state = daily[[*GROUP, "obs_day"]].copy()
+    state["group_last"] = daily["median"]
+    state["group_recent"] = pd.concat([daily["median"], prev1, prev2], axis=1).mean(axis=1)
+    state["group_low"] = g["min"].cummin()
+    state["group_change"] = daily["median"] - prev1
+    state["group_days"] = g.cumcount() + 1
+    state["first_day"] = g["obs_day"].cummin()
+    state["last_day"] = daily["obs_day"]
+    return state
+
+
+def _route_state(h: pd.DataFrame, last_day: pd.Timestamp) -> pd.DataFrame:
+    """Per route and calendar day: the median of its daily median log prices over the trailing
+    ROUTE_RECENT_DAYS and ROUTE_LONG_DAYS days, that day included."""
+    daily = h.groupby([*ROUTE, "obs_day"], dropna=False)["log_price"].median().reset_index()
+    routes = daily[ROUTE].drop_duplicates().reset_index(drop=True)
+    daily = daily.merge(routes.reset_index().rename(columns={"index": "route"}), on=ROUTE)
+    wide = daily.pivot(index="obs_day", columns="route", values="log_price")
+    days = pd.date_range(wide.index.min(), max(wide.index.max(), last_day), freq="D")
+    wide = wide.reindex(days)
+    recent = wide.rolling(ROUTE_RECENT_DAYS, min_periods=1).median()
+    long = wide.rolling(ROUTE_LONG_DAYS, min_periods=1).median()
+    state = pd.DataFrame(
+        {
+            "state_day": np.repeat(days.to_numpy(), wide.shape[1]),
+            "route": np.tile(wide.columns.to_numpy(), len(days)),
+            "route_recent": recent.to_numpy().ravel(),
+            "route_drift": (recent - long).to_numpy().ravel(),
+        }
+    ).dropna(subset=["route_recent"])
+    state = state.merge(routes.reset_index().rename(columns={"index": "route"}), on="route")
+    return state[[*ROUTE, "state_day", "route_recent", "route_drift"]]
+
+
+def _has_history(df: pd.DataFrame) -> bool:
+    return set(HISTORY) <= set(df.columns)
+
+
+def features(df: pd.DataFrame, vocab: Vocabulary, history: bool = False) -> pd.DataFrame:
     """The model's inputs for rows with origin_city, destination, destination_country,
-    stay_bucket, outbound_date and obs_day (unknown categories become missing)."""
+    stay_bucket, outbound_date and obs_day (unknown categories become missing); with `history`
+    also the HISTORY columns, which the rows must carry (with_history)."""
     lead = (df["outbound_date"] - df["obs_day"]).dt.days
     out = pd.DataFrame(index=df.index)
     for c in CATEGORICAL:
@@ -114,7 +261,11 @@ def features(df: pd.DataFrame, vocab: Vocabulary) -> pd.DataFrame:
     out["departure_weekday"] = df["outbound_date"].dt.day_of_week.astype(float)
     out["departure_month_number"] = df["outbound_date"].dt.month.astype(float)
     out["one_way"] = (df["stay_bucket"] == "one_way").astype(float)
-    return out[FEATURES]
+    if not history:
+        return out[FEATURES]
+    for c in HISTORY:
+        out[c] = df[c].astype(float)
+    return out[FEATURES + HISTORY]
 
 
 @dataclass
@@ -123,19 +274,36 @@ class Fitted:
     vocab: Vocabulary
     training_rows: int
     training_days: int
+    history_features: bool = False
+    history: pd.DataFrame = field(repr=False, default_factory=pd.DataFrame)  # training rows
 
     def expected(self, df: pd.DataFrame) -> np.ndarray:
-        """Expected price per adult (EUR) for the rows of `df`."""
+        """Expected price per adult (EUR) for the rows of `df`. With history features, rows
+        without the HISTORY columns get them from the training observations (the days before
+        each row's obs_day)."""
         if df.empty:
             return np.array([], dtype=float)
-        return np.exp(self.model.predict(features(df, self.vocab)))
+        rows = df
+        if self.history_features and not _has_history(df):
+            rows = with_history(df, self.history)
+        X = features(rows, self.vocab, self.history_features)
+        return np.exp(self.model.predict(X))
 
 
 def fit(train: pd.DataFrame, make_regressor: Callable[[], Regressor], params: Params) -> Fitted:
-    vocab = Vocabulary.fit(train, params.max_categories)
+    """Fit on prepared observations. With history features, rows that already carry the
+    HISTORY columns must have them from with_history (walk_forward computes them once)."""
+    rows = train
+    if params.history_features and not _has_history(train):
+        rows = with_history(train, train)
+    vocab = Vocabulary.fit(rows, params.max_categories)
     model = make_regressor()
-    model.fit(features(train, vocab), np.log(train["price_per_adult_eur"].to_numpy()))
-    return Fitted(model, vocab, len(train), train["obs_day"].nunique())
+    X = features(rows, vocab, params.history_features)
+    model.fit(X, np.log(rows["price_per_adult_eur"].to_numpy()))
+    history = train if params.history_features else train.iloc[0:0]
+    return Fitted(
+        model, vocab, len(rows), rows["obs_day"].nunique(), params.history_features, history
+    )
 
 
 # --- walk-forward predictions -----------------------------------------------------------------
@@ -150,8 +318,12 @@ def walk_forward(
 ) -> pd.Series:
     """Out-of-sample expected prices for the rows observed in [first_day, last_day]: each block
     of `refit_days` days is predicted by a model fitted only on the days before the block.
-    Blocks with fewer than `min_train_days` observation days behind them get no prediction."""
+    Blocks with fewer than `min_train_days` observation days behind them get no prediction.
+    History features of a row come from the days before its own obs_day, also inside the
+    block: the job refits daily, so on each day it knows every day before."""
     expected = pd.Series(np.nan, index=obs.index)
+    if params.history_features:
+        obs = with_history(obs, obs)
     start = first_day
     while start <= last_day:
         end = min(start + pd.Timedelta(days=params.refit_days - 1), last_day)
@@ -220,20 +392,17 @@ def would_be_alerts(scored: pd.DataFrame, reference: str, params: Params) -> pd.
     trip per cooldown_days."""
     limit = scored[reference] * (100 - params.sensitivity_pct) / 100.0
     passing = scored[scored["price_per_adult_eur"] <= limit].sort_values([*TRIP, "obs_day"])
-    keep, last = [], {}
-    for idx, row in passing.iterrows():
-        trip = tuple(_key(row[c]) for c in TRIP)
-        before = last.get(trip)
-        if before is None or (row["obs_day"] - before).days >= params.cooldown_days:
-            keep.append(idx)
-            last[trip] = row["obs_day"]
-    alerts = passing.loc[keep].copy()
+    trips = passing.groupby(TRIP, dropna=False, sort=False).ngroup().to_numpy()
+    days = (passing["obs_day"] - pd.Timestamp("1970-01-01")).dt.days.to_numpy()
+    keep = np.zeros(len(passing), dtype=bool)
+    last_trip, last_day = None, 0
+    for i in range(len(passing)):
+        if trips[i] != last_trip or days[i] - last_day >= params.cooldown_days:
+            keep[i] = True
+            last_trip, last_day = trips[i], days[i]
+    alerts = passing[keep].copy()
     alerts["reference_eur"] = alerts[reference]
     return alerts
-
-
-def _key(v):
-    return None if pd.isna(v) else v
 
 
 def label(alerts: pd.DataFrame, obs: pd.DataFrame, params: Params) -> pd.DataFrame:
@@ -323,6 +492,8 @@ class Evaluation:
     holdout_mae_eur: float | None
     holdout_mdape: float | None
     scored_rows: int
+    scored: pd.DataFrame = field(repr=False, default_factory=pd.DataFrame)  # both references
+    comparison: dict[str, Any] = field(default_factory=dict)  # compare(); {} without scored rows
 
 
 def evaluate(
@@ -376,7 +547,166 @@ def evaluate(
         alerts.append(labelled)
         rows.append(summarize(labelled, rule, replay_from, replay_to))
     rows[1]["holdout_mae_eur"], rows[1]["holdout_mdape"] = mae, mdape
-    return Evaluation(rows, pd.concat(alerts), mae, mdape, len(scored))
+    comparison = compare(scored, obs, params) if len(scored) else {}
+    return Evaluation(rows, pd.concat(alerts), mae, mdape, len(scored), scored, comparison)
+
+
+# --- the comparison ---------------------------------------------------------------------------
+
+
+def compare(scored: pd.DataFrame, obs: pd.DataFrame, params: Params) -> dict[str, Any]:
+    """The model against the median Baseline on the same scored rows (evaluate's: price,
+    baseline, expected), JSON-ready:
+    default: both rules at params.sensitivity_pct; equal_volume: the median rule at it, the
+    model at the sensitivity that raises as many alerts. Each: per rule alerts, labelled and
+    rates; the model-minus-median difference of good-buy and waiting-paid-off rates with 95%
+    bootstrap intervals resampling trips (ci_trip) and weeks (ci_week); overlap: the alerts
+    both rules raise (same trip, same day) and those only one raises.
+    weekly: per week of the alert day, each rule's labelled alerts and rates (equal volume).
+    prediction_error: MAE (EUR) and MdAPE of the model and of the median Baseline taken as a
+    prediction of the day's price."""
+    median = label(would_be_alerts(scored, "baseline", params), obs, params)
+    model = label(would_be_alerts(scored, "expected", params), obs, params)
+    model_eq, model_pct = alerts_at_volume(scored, "expected", len(median), params)
+    model_eq = label(model_eq, obs, params)
+    return {
+        "default": {
+            "model_sensitivity_pct": params.sensitivity_pct,
+            **_paired(median, model, params),
+        },
+        "equal_volume": {"model_sensitivity_pct": model_pct, **_paired(median, model_eq, params)},
+        "weekly": _weekly(median, model_eq),
+        "prediction_error": _prediction_error(scored),
+    }
+
+
+def alerts_at_volume(
+    scored: pd.DataFrame, reference: str, target: int, params: Params
+) -> tuple[pd.DataFrame, float]:
+    """The would-be Alerts against `reference` at the sensitivity (bisected to 0.01 points)
+    whose alert count is closest to `target`, and that sensitivity."""
+    lo, hi = 0.0, 99.0
+    best: tuple[pd.DataFrame, float] | None = None
+    while hi - lo > 0.01:
+        pct = (lo + hi) / 2
+        alerts = would_be_alerts(scored, reference, replace(params, sensitivity_pct=pct))
+        if best is None or abs(len(alerts) - target) < abs(len(best[0]) - target):
+            best = (alerts, pct)
+        if len(alerts) == target:
+            break
+        lo, hi = (pct, hi) if len(alerts) > target else (lo, pct)
+    assert best is not None
+    return best[0], round(best[1], 2)
+
+
+def _trip_key(x: pd.DataFrame) -> pd.Series:
+    ret = x["return_date"].dt.strftime("%Y-%m-%d").fillna("one_way")
+    out = x["origin"].astype(str) + "|" + x["destination"].astype(str)
+    return out + "|" + x["outbound_date"].dt.strftime("%Y-%m-%d") + "|" + ret
+
+
+def _units(alerts: pd.DataFrame) -> pd.DataFrame:
+    """Labelled alerts with their resampling units: trip, and week (Monday) of the alert day."""
+    known = alerts[alerts["outcome"] != "unlabelled"]
+    week = known["obs_day"] - pd.to_timedelta(known["obs_day"].dt.day_of_week, unit="D")
+    return known.assign(trip=_trip_key(known), week=week.dt.strftime("%Y-%m-%d"))
+
+
+def _rates(alerts: pd.DataFrame) -> dict[str, Any]:
+    known = alerts[alerts["outcome"] != "unlabelled"]
+    n = len(known)
+    return {
+        "alerts": int(len(alerts)),
+        "labelled": int(n),
+        "good_buy_rate": round(float((known["outcome"] == "good_buy").mean()), 4) if n else None,
+        "waiting_paid_off_rate": (
+            round(float((known["outcome"] == "waiting_paid_off").mean()), 4) if n else None
+        ),
+    }
+
+
+def _paired(median: pd.DataFrame, model: pd.DataFrame, params: Params) -> dict[str, Any]:
+    a, b = _units(median), _units(model)
+    out: dict[str, Any] = {"median": _rates(median), "model": _rates(model)}
+    for outcome, name in (
+        ("good_buy", "good_buy_rate"),
+        ("waiting_paid_off", "waiting_paid_off_rate"),
+    ):
+        if len(a) and len(b):
+            diff = (b["outcome"] == outcome).mean() - (a["outcome"] == outcome).mean()
+            out[f"{name}_diff"] = round(float(diff), 4)
+            for unit in ("trip", "week"):
+                out[f"{name}_diff_ci_{unit}"] = _bootstrap(a, b, unit, outcome, params)
+        else:
+            out[f"{name}_diff"] = None
+    out["overlap"] = _overlap(median, model)
+    return out
+
+
+def _bootstrap(
+    a: pd.DataFrame, b: pd.DataFrame, unit: str, outcome: str, params: Params
+) -> list[float]:
+    """95% percentile interval of rate(b) - rate(a) of `outcome`, resampling whole `unit`s
+    (trips or weeks) with replacement, the same units for both rules (paired)."""
+    units = pd.Index(pd.concat([a[unit], b[unit]]).unique())
+    k = len(units)
+
+    def sums(x: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+        i = units.get_indexer(x[unit])
+        hits = (x["outcome"] == outcome).to_numpy(dtype=float)
+        return np.bincount(i, minlength=k).astype(float), np.bincount(i, hits, minlength=k)
+
+    (na, ya), (nb, yb) = sums(a), sums(b)
+    rng = np.random.default_rng(params.bootstrap_seed)
+    diffs = []
+    for _ in range(0, params.bootstrap_samples, 500):  # 500 resamples at a time: bounded memory
+        w = rng.multinomial(k, np.full(k, 1.0 / k), size=500).astype(float)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            diffs.append((w @ yb) / (w @ nb) - (w @ ya) / (w @ na))
+    d = np.concatenate(diffs)[: params.bootstrap_samples]
+    d = d[np.isfinite(d)]
+    return [round(float(np.percentile(d, 2.5)), 4), round(float(np.percentile(d, 97.5)), 4)]
+
+
+def _overlap(median: pd.DataFrame, model: pd.DataFrame) -> dict[str, dict[str, Any]]:
+    """Alerts raised by both rules on the same trip and day (same price, same outcome), and by
+    one rule only."""
+
+    def keys(x: pd.DataFrame) -> set[str]:
+        return set(_trip_key(x) + "|" + x["obs_day"].dt.strftime("%Y-%m-%d"))
+
+    km, kb = keys(median), keys(model)
+    in_median = (_trip_key(model) + "|" + model["obs_day"].dt.strftime("%Y-%m-%d")).isin(km)
+    in_model = (_trip_key(median) + "|" + median["obs_day"].dt.strftime("%Y-%m-%d")).isin(kb)
+    return {
+        "both": _rates(model[in_median]),
+        "model_only": _rates(model[~in_median]),
+        "median_only": _rates(median[~in_model]),
+    }
+
+
+def _weekly(median: pd.DataFrame, model: pd.DataFrame) -> list[dict[str, Any]]:
+    a, b = _units(median), _units(model)
+    rows = []
+    for week in sorted(set(a["week"]) | set(b["week"])):
+        row: dict[str, Any] = {"week": week}
+        for rule, x in (("median", a), ("model", b)):
+            r = _rates(x[x["week"] == week])
+            row[f"{rule}_labelled"] = r["labelled"]
+            row[f"{rule}_good_buy_rate"] = r["good_buy_rate"]
+            row[f"{rule}_waiting_paid_off_rate"] = r["waiting_paid_off_rate"]
+        rows.append(row)
+    return rows
+
+
+def _prediction_error(scored: pd.DataFrame) -> dict[str, Any]:
+    price = scored["price_per_adult_eur"]
+    out: dict[str, Any] = {"rows": int(len(scored))}
+    for rule, column in (("model", "expected"), ("median", "baseline")):
+        error = (scored[column] - price).abs()
+        out[f"{rule}_mae_eur"] = round(float(error.mean()), 2) if len(error) else None
+        out[f"{rule}_mdape"] = round(float((error / price).median()), 4) if len(error) else None
+    return out
 
 
 def _no_alerts() -> pd.DataFrame:
