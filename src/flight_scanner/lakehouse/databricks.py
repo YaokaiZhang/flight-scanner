@@ -9,8 +9,10 @@ One `run(export)`:
   3. polls the run until it terminates;
   4. reads the gold tables through a SQL warehouse (SQL Statement Execution API, JSON_ARRAY);
   5. optionally (model_job_id) starts the price model job the same way and reads its tables
-     (MODEL_TABLES); its failure or unavailability is reported in the result, never raised:
-     the Baselines and the backtest are published either way;
+     (MODEL_TABLES; the expected prices, past the 25 MiB INLINE cap, through EXTERNAL_LINKS:
+     presigned chunk URLs fetched without the token); its failure or unavailability is
+     reported in the result, never raised: the Baselines and the backtest are published
+     either way;
   6. deletes export folders RETENTION_DAYS or more older than this export (Files API). Only
      the volume (the transfer area) is pruned: bronze keeps every landed row (ADR-0006), and
      the job re-reads every file still on the volume, so a missed load heals itself. Best
@@ -50,6 +52,9 @@ log = logging.getLogger(__name__)
 # merges every archive file still on the volume, so a load missed on one day is caught up on the
 # next ones within this window (and after that, the unadvanced watermark resends the rows).
 RETENTION_DAYS = 7
+
+# model tables too big for an INLINE answer (25 MiB): one expected price per trip group and day
+LARGE_MODEL_TABLES = {"price_model_expected"}
 
 TERMINAL = {"TERMINATED", "SKIPPED", "INTERNAL_ERROR"}
 _QUOTA = re.compile(r"quota|resource_exhausted|rate limit", re.IGNORECASE)
@@ -138,7 +143,11 @@ class DatabricksLakehouse:
             try:
                 self._run_job(self.model_job_id, params)
                 model = {
-                    t: self._select(f"SELECT * FROM {self.catalog}.gold.{t}") for t in MODEL_TABLES
+                    t: self._select(
+                        f"SELECT * FROM {self.catalog}.gold.{t}",
+                        large=t in LARGE_MODEL_TABLES,
+                    )
+                    for t in MODEL_TABLES
                 }
                 model_status = "ok"
             except LakehouseUnavailable as e:  # the Baselines are still published
@@ -209,7 +218,9 @@ class DatabricksLakehouse:
                 raise LakehouseUnavailable("over_quota", message)
             raise LakehouseError(f"job run {run_id} {state.get('result_state')}: {message}")
 
-    def _select(self, statement: str) -> list[dict[str, Any]]:
+    def _select(self, statement: str, large: bool = False) -> list[dict[str, Any]]:
+        """The statement's rows. INLINE answers are capped at 25 MiB; a `large` result is read
+        with EXTERNAL_LINKS instead: each chunk is a presigned URL, fetched without the token."""
         answer = self._json(
             "POST",
             "/api/2.0/sql/statements",
@@ -218,7 +229,7 @@ class DatabricksLakehouse:
                 "statement": statement,
                 "wait_timeout": "50s",
                 "on_wait_timeout": "CONTINUE",
-                "disposition": "INLINE",
+                "disposition": "EXTERNAL_LINKS" if large else "INLINE",
                 "format": "JSON_ARRAY",
             },
         )
@@ -238,12 +249,46 @@ class DatabricksLakehouse:
         rows: list[dict[str, Any]] = []
         chunk = answer.get("result") or {}
         while True:
-            for cells in chunk.get("data_array") or []:
-                rows.append({n: _typed(v, t) for (n, t), v in zip(columns, cells, strict=True)})
-            link = chunk.get("next_chunk_internal_link")
+            link = None
+            if large:
+                for external in chunk.get("external_links") or []:
+                    for cells in self._download(external):
+                        rows.append(
+                            {n: _typed(v, t) for (n, t), v in zip(columns, cells, strict=True)}
+                        )
+                    link = external.get("next_chunk_internal_link") or link
+            else:
+                for cells in chunk.get("data_array") or []:
+                    rows.append({n: _typed(v, t) for (n, t), v in zip(columns, cells, strict=True)})
+                link = chunk.get("next_chunk_internal_link")
             if not link:
                 return rows
             chunk = self._json("GET", link)
+
+    def _download(self, external: dict[str, Any]) -> list[list[str | None]]:
+        """One EXTERNAL_LINKS chunk: a presigned cloud-storage URL. It must not carry the token
+        (it is not the workspace); only the headers Databricks lists for it are sent."""
+        url = external["external_link"]
+        headers = dict(external.get("http_headers") or {})
+        for attempt in range(self.max_retries + 1):
+            last = attempt == self.max_retries
+            try:
+                resp = self.transport("GET", url, headers, None, self.request_timeout)
+            except OSError as e:
+                if last:
+                    raise LakehouseUnavailable("unavailable", f"result chunk: {e}") from e
+            else:
+                if resp.status < 400:
+                    try:
+                        return json.loads(resp.body)
+                    except ValueError as e:
+                        raise LakehouseError("result chunk: not JSON") from e
+                if resp.status < 500:  # e.g. an expired link: the statement can be rerun
+                    raise LakehouseError(f"result chunk: {resp.status}")
+                if last:
+                    raise LakehouseUnavailable("unavailable", f"result chunk: {resp.status}")
+            self.sleep(2.0 * 2**attempt)
+        raise AssertionError("unreachable")
 
     # --- HTTP ----------------------------------------------------------------------------
 

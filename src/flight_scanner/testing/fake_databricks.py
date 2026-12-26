@@ -15,7 +15,9 @@
 
 It answers the Files API (uploads, listing and deletes, kept in memory), Jobs API run-now /
 runs/get and the SQL Statement Execution API (`SELECT * FROM <catalog>.gold.<table>`,
-JSON_ARRAY). run-now runs the analytics job the way the workspace would, but on Postgres:
+JSON_ARRAY; INLINE, or EXTERNAL_LINKS with each chunk at a presigned STORAGE URL that refuses
+the token, as cloud storage would). run-now runs the analytics job the way the workspace
+would, but on Postgres:
   bronze  every archive file still on the volume (landing.*) is merged into `bronze` on its
           payload id, as medallion.sql's MERGE does: a payload already archived, or found in a
           newer file, is not added again; nothing is ever removed;
@@ -110,6 +112,7 @@ def _json(status: int, payload: dict) -> HttpResponse:
 
 class FakeDatabricks:
     HOST = "https://fake-workspace.cloud.databricks.com"
+    STORAGE = "https://fake-storage.blob.core.windows.net"  # where EXTERNAL_LINKS point
     MODEL_JOB_ID = 2  # any other job id is the analytics job
 
     def __init__(self, admin_db: DbSettings, work_dir: Path):
@@ -120,6 +123,7 @@ class FakeDatabricks:
         self.runs: dict[int, dict] = {}
         self.gold: dict[str, list[dict]] = {}
         self.chunks: dict[str, dict] = {}  # next_chunk_internal_link -> chunk
+        self.stored_chunks: dict[str, list[list]] = {}  # presigned URL -> its JSON_ARRAY rows
         self.bronze: dict[str, pa.Table] = {}  # landing relation -> archived rows
         self.model: dict[str, list[dict]] | None = None
         self.model_failing = False
@@ -153,6 +157,10 @@ class FakeDatabricks:
     ) -> HttpResponse:
         if self.mode == "down":
             return _json(503, {"error_code": "TEMPORARILY_UNAVAILABLE", "message": "down"})
+        if url.startswith(self.STORAGE):  # a presigned link: the token must not come along
+            if "Authorization" in headers or method != "GET" or url not in self.stored_chunks:
+                return HttpResponse(403, {}, b"<Error>AuthenticationFailed</Error>")
+            return HttpResponse(200, {}, json.dumps(self.stored_chunks[url]).encode())
         if not headers.get("Authorization", "").startswith("Bearer "):
             return _json(401, {"error_code": "UNAUTHENTICATED", "message": "no token"})
         parts = urlsplit(url)
@@ -183,7 +191,8 @@ class FakeDatabricks:
             run_id = int(parse_qs(parts.query)["run_id"][0])
             return _json(200, {"run_id": run_id, "state": self.runs[run_id]})
         if method == "POST" and path == "/api/2.0/sql/statements":
-            return self._statement(json.loads(body or b"{}")["statement"])
+            request = json.loads(body or b"{}")
+            return self._statement(request["statement"], request.get("disposition", "INLINE"))
         if method == "GET" and path in self.chunks:
             return _json(200, self.chunks[path])
         return _json(404, {"error_code": "ENDPOINT_NOT_FOUND", "message": f"{method} {path}"})
@@ -222,7 +231,7 @@ class FakeDatabricks:
         self.runs[run_id] = {"life_cycle_state": "TERMINATED", **state}
         return _json(200, {"run_id": run_id, "number_in_job": run_id})
 
-    def _statement(self, statement: str) -> HttpResponse:
+    def _statement(self, statement: str, disposition: str = "INLINE") -> HttpResponse:
         match = re.fullmatch(r"SELECT \* FROM \w+\.gold\.(\w+)", statement.strip())
         if not match or match.group(1) not in self.gold:
             return _json(
@@ -241,10 +250,23 @@ class FakeDatabricks:
         # two chunks when there is more than one row, to exercise chunk links
         data = [[_cell(r[n]) for n in names] for r in rows]
         sid = uuid.uuid4().hex
-        first: dict = {"chunk_index": 0, "data_array": data[:1]}
-        if len(data) > 1:
-            first["next_chunk_internal_link"] = f"/api/2.0/sql/statements/{sid}/result/chunks/1"
-            self.chunks[first["next_chunk_internal_link"]] = {"data_array": data[1:]}
+        pieces = [data[:1], data[1:]] if len(data) > 1 else [data]
+        if disposition == "EXTERNAL_LINKS":
+            links = []
+            for i, piece in enumerate(pieces):
+                url = f"{self.STORAGE}/results/{sid}/chunk-{i}?sig=presigned"
+                self.stored_chunks[url] = piece
+                links.append({"chunk_index": i, "external_link": url, "http_headers": {}})
+            for i in range(len(links) - 1):
+                nxt = f"/api/2.0/sql/statements/{sid}/result/chunks/{i + 1}"
+                links[i]["next_chunk_internal_link"] = nxt
+                self.chunks[nxt] = {"external_links": [links[i + 1]]}
+            first: dict = {"external_links": links[:1]}
+        else:
+            first = {"chunk_index": 0, "data_array": pieces[0]}
+            if len(pieces) > 1:
+                first["next_chunk_internal_link"] = f"/api/2.0/sql/statements/{sid}/result/chunks/1"
+                self.chunks[first["next_chunk_internal_link"]] = {"data_array": pieces[1]}
         return _json(
             200,
             {

@@ -77,6 +77,41 @@ def statement(rows: list[list], columns=BASELINE_COLUMNS, next_link: str | None 
     )
 
 
+def linked_statement(columns, links: list[dict]):
+    """A finished statement with disposition EXTERNAL_LINKS: its first chunk's presigned links."""
+    return ok(
+        {
+            "statement_id": "s-2",
+            "status": {"state": "SUCCEEDED"},
+            "manifest": {
+                "format": "JSON_ARRAY",
+                "schema": {
+                    "columns": [
+                        {"name": n, "type_name": t, "position": i}
+                        for i, (n, t) in enumerate(columns)
+                    ]
+                },
+            },
+            "result": {"external_links": links},
+        }
+    )
+
+
+def link(index: int, next_link: str | None = None) -> dict:
+    entry = {
+        "chunk_index": index,
+        "external_link": f"https://storage.example.com/chunk-{index}?sig=presigned",
+        "http_headers": {"x-ms-blob-type": "BlockBlob"},
+    }
+    if next_link:
+        entry["next_chunk_internal_link"] = next_link
+    return entry
+
+
+def raw(rows: list[list]) -> HttpResponse:
+    return HttpResponse(200, {}, json.dumps(rows).encode())
+
+
 ROW = ["route", "2026-11-01", "100.00", "84", "2026-11-11T03:00:00.000Z"]
 
 
@@ -180,7 +215,8 @@ def test_the_price_model_job_runs_after_the_analytics_job_and_its_tables_are_rea
         *model_script(
             terminated(),
             statement([["median", "0.4", "40"], ["model", "0.6", "32"]], EVALUATION_COLUMNS),
-            statement([["BCN", "2026-11-11", "120.00"]], EXPECTED_COLUMNS),
+            linked_statement(EXPECTED_COLUMNS, [link(0)]),
+            raw([["BCN", "2026-11-11", "120.00"]]),
             ok({"contents": []}),
         )
     )
@@ -207,6 +243,42 @@ def test_the_price_model_job_runs_after_the_analytics_job_and_its_tables_are_rea
         {"destination": "BCN", "valid_on": date(2026, 11, 11), "expected": Decimal("120.00")}
     ]
     assert result.gold["baselines"]
+
+
+def test_expected_prices_come_through_external_links_in_chunks_without_the_token(export):
+    # the expected prices outgrow the 25 MiB INLINE limit, so they are read with EXTERNAL_LINKS:
+    # each chunk is a presigned URL fetched without the token, the next one listed per chunk
+    chunk_1 = "/api/2.0/sql/statements/s-2/result/chunks/1"
+    transport = ScriptedTransport(
+        *model_script(
+            terminated(),
+            statement([["model", "0.6", "32"]], EVALUATION_COLUMNS),
+            linked_statement(EXPECTED_COLUMNS, [link(0, next_link=chunk_1)]),
+            raw([["BCN", "2026-11-11", "120.00"]]),
+            ok({"external_links": [link(1)]}),
+            raw([["ALC", "2026-11-12", "80.50"], ["OSL", "2026-11-12", None]]),
+            ok({"contents": []}),
+        )
+    )
+
+    result = lakehouse(transport, model_job_id=43).run(export)
+
+    evaluation, expected = (json.loads(c[3]) for c in transport.calls[10:12])
+    assert (evaluation["disposition"], expected["disposition"]) == ("INLINE", "EXTERNAL_LINKS")
+    assert expected["format"] == "JSON_ARRAY"
+    fetched = [(c[1], c[2]) for c in transport.calls[12:15]]
+    assert fetched == [
+        ("https://storage.example.com/chunk-0?sig=presigned", {"x-ms-blob-type": "BlockBlob"}),
+        (HOST + chunk_1, fetched[1][1]),
+        ("https://storage.example.com/chunk-1?sig=presigned", {"x-ms-blob-type": "BlockBlob"}),
+    ]
+    assert fetched[1][1]["Authorization"] == "Bearer dapi-secret"  # the internal link is the API
+    assert result.model_status == "ok"
+    assert result.model["price_model_expected"] == [
+        {"destination": "BCN", "valid_on": date(2026, 11, 11), "expected": Decimal("120.00")},
+        {"destination": "ALC", "valid_on": date(2026, 11, 12), "expected": Decimal("80.50")},
+        {"destination": "OSL", "valid_on": date(2026, 11, 12), "expected": None},
+    ]
 
 
 def test_a_failing_price_model_job_never_costs_the_baselines(export):
