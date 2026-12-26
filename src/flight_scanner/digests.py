@@ -15,7 +15,14 @@ from itertools import groupby
 import psycopg
 
 from flight_scanner.clock import OWNER_TZ
-from flight_scanner.deals import CHANNEL_FILTER, WATCH_CHANNELS, AlertDeliveryError, _message
+from flight_scanner.deals import (
+    ALERTABLE,
+    CHANNEL_FILTER,
+    MAX_UNVERIFIED_AGE,
+    WATCH_CHANNELS,
+    AlertDeliveryError,
+    _message,
+)
 from flight_scanner.notify.base import DigestMessage, Notifier, deliver_digest
 
 DIGEST_TIME = time(8, 0)
@@ -46,13 +53,20 @@ def send_digests(conn: psycopg.Connection, notifiers: Sequence[Notifier], now: d
                FROM app.deals d JOIN app.watches w ON w.id = d.watch_id
                WHERE w.status = 'active' AND w.delivery = 'digest'
                  AND d.verification <> 'failed'
+                 AND {ALERTABLE}
                  AND {CHANNEL_FILTER}
                  AND d.alert_due_at < %(cutoff)s
                  AND NOT EXISTS (SELECT 1 FROM app.alerts a
                                  WHERE a.deal_id = d.id AND a.channel = %(ch)s
                                    AND a.alert_round = d.alert_round)
                ORDER BY d.watch_id, d.id""",
-            {"ch": n.channel, "chosen": list(WATCH_CHANNELS), "cutoff": cutoff},
+            {
+                "ch": n.channel,
+                "chosen": list(WATCH_CHANNELS),
+                "cutoff": cutoff,
+                "now": now,
+                "max_age": MAX_UNVERIFIED_AGE,
+            },
         ).fetchall()
         for (watch_id, watch_name), group in groupby(
             pending, key=lambda d: (d["watch_id"], d["watch_name"])

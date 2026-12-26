@@ -14,6 +14,8 @@ Rules:
   became due, another Deal of the same Watch and route (other dates) was alerted on that channel
   at a price it doesn't beat by REALERT_DROP. Due rounds go out cheapest first, so a scan finding
   one route on many dates alerts only its cheapest trip.
+- A round is held (not sent) while the trip leaves today or earlier (Helsinki), or while the
+  Deal is unverified and its price was observed more than MAX_UNVERIFIED_AGE ago (ALERTABLE).
 - A round whose Verification failed is never sent. A Verified Deal's Alert carries the live price
   (for the Watch's adults) instead of the cached estimate.
 """
@@ -26,6 +28,7 @@ from decimal import Decimal
 
 import psycopg
 
+from flight_scanner.clock import OWNER_TZ
 from flight_scanner.notify.base import AlertMessage, Notifier
 from flight_scanner.notify.content import booking_link
 
@@ -37,6 +40,13 @@ CHANNEL_FILTER = "(%(ch)s <> ALL(%(chosen)s) OR %(ch)s = ANY(w.channels))"
 REALERT_DROP = Decimal("0.10")  # a further drop of 10% from the last alerted price alerts again
 REAPPEARANCE_GAP = timedelta(hours=24)  # a fare gone this long alerts again when it returns
 ROUTE_QUIET = timedelta(days=7)  # other dates on an alerted route stay quiet this long
+# An unverified Deal whose price was observed longer ago than this is not alerted: cached
+# prices (Travelpayouts) can be weeks old and long gone. A live check (Verification) lifts it.
+MAX_UNVERIFIED_AGE = timedelta(days=7)
+# SQL (Deal `d`, params now, max_age): the Deal can still be alerted. Its trip leaves after today
+# (Helsinki), and its price is verified live or observed within max_age.
+ALERTABLE = f"""d.outbound_date > (%(now)s AT TIME ZONE '{OWNER_TZ.key}')::date
+    AND (d.verification = 'verified' OR d.observed_at >= %(now)s - %(max_age)s)"""
 
 _DEDUP_KEY = "(watch_id, origin, destination, outbound_date, coalesce(return_date, '0001-01-01'))"
 # A further Alert round is due for an existing Deal (old row `d`) seen again as `excluded`.
@@ -190,12 +200,18 @@ def send_alerts(conn: psycopg.Connection, notifiers: Sequence[Notifier], now: da
                FROM app.deals d JOIN app.watches w ON w.id = d.watch_id
                WHERE w.status = 'active' AND w.delivery = 'immediate'
                  AND d.verification <> 'failed'
+                 AND {ALERTABLE}
                  AND {CHANNEL_FILTER}
                  AND NOT EXISTS (SELECT 1 FROM app.alerts a
                                  WHERE a.deal_id = d.id AND a.channel = %(ch)s
                                    AND a.alert_round = d.alert_round)
                ORDER BY d.price_total_eur, d.id""",
-            {"ch": n.channel, "chosen": list(WATCH_CHANNELS)},
+            {
+                "ch": n.channel,
+                "chosen": list(WATCH_CHANNELS),
+                "now": now,
+                "max_age": MAX_UNVERIFIED_AGE,
+            },
         ).fetchall()
         for d in pending:
             if _route_quiet(conn, d, n.channel):
