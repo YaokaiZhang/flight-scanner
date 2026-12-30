@@ -65,7 +65,7 @@ def send_digests(conn: psycopg.Connection, notifiers: Sequence[Notifier], now: d
                 "chosen": list(WATCH_CHANNELS),
                 "cutoff": cutoff,
                 "now": now,
-                "max_age": MAX_UNVERIFIED_AGE,
+                "observed_since": now - MAX_UNVERIFIED_AGE,
             },
         ).fetchall()
         for (watch_id, watch_name), group in groupby(

@@ -287,7 +287,8 @@ def test_a_watch_whose_departure_window_has_passed_expires_and_stops_scanning(pi
     pipeline.clock.set(datetime(2026, 11, 30, 21, 0, tzinfo=UTC))  # 23:00 in Helsinki
     pipeline.run()
     assert pipeline.get_watch(w.id).status == "active"
-    assert len(pipeline.notifier.alerts) == 1
+    assert deal_trips(pipeline) == {(date(2026, 11, 30), date(2026, 12, 4))}
+    assert pipeline.notifier.alerts == []  # the trip leaves today: found, but not alerted
 
     pipeline.clock.set(datetime(2026, 11, 30, 22, 30, tzinfo=UTC))  # 00:30 on 1 Dec in Helsinki
     fetches = pipeline.fake.fetch_count

@@ -43,10 +43,11 @@ ROUTE_QUIET = timedelta(days=7)  # other dates on an alerted route stay quiet th
 # An unverified Deal whose price was observed longer ago than this is not alerted: cached
 # prices (Travelpayouts) can be weeks old and long gone. A live check (Verification) lifts it.
 MAX_UNVERIFIED_AGE = timedelta(days=7)
-# SQL (Deal `d`, params now, max_age): the Deal can still be alerted. Its trip leaves after today
-# (Helsinki), and its price is verified live or observed within max_age.
+# SQL (Deal `d`, params now, observed_since): the Deal can still be alerted. Its trip leaves after
+# today (Helsinki), and its price is verified live or observed at observed_since or later. That
+# instant is computed in Python: in SQL, 7 days back is an hour off across a clock change.
 ALERTABLE = f"""d.outbound_date > (%(now)s AT TIME ZONE '{OWNER_TZ.key}')::date
-    AND (d.verification = 'verified' OR d.observed_at >= %(now)s - %(max_age)s)"""
+    AND (d.verification = 'verified' OR d.observed_at >= %(observed_since)s)"""
 
 _DEDUP_KEY = "(watch_id, origin, destination, outbound_date, coalesce(return_date, '0001-01-01'))"
 # A further Alert round is due for an existing Deal (old row `d`) seen again as `excluded`.
@@ -210,7 +211,7 @@ def send_alerts(conn: psycopg.Connection, notifiers: Sequence[Notifier], now: da
                 "ch": n.channel,
                 "chosen": list(WATCH_CHANNELS),
                 "now": now,
-                "max_age": MAX_UNVERIFIED_AGE,
+                "observed_since": now - MAX_UNVERIFIED_AGE,
             },
         ).fetchall()
         for d in pending:
