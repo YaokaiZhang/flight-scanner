@@ -21,6 +21,10 @@ run_coordinator:
 run_monitoring:
   enabled: true
   max_runtime_seconds: 7200
+  # Counted from the run's creation until it is queued (then again from launch until it starts).
+  # Writing a scan's plan to Postgres takes 20-40 s, but minutes while another scan's dbt build
+  # keeps the disk busy; the default 180 s failed such scans.
+  start_timeout_seconds: 360
 
 telemetry:
   enabled: false

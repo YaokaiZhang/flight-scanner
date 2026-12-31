@@ -35,6 +35,10 @@ DBT_PROJECT_DIR = Path(
 PROFILE = "flight_scanner"
 AS_OF_ENV = "FS_AS_OF"  # the injected clock's instant, read by the `as_of()` macro
 PARTIAL_PARSE = "partial_parse.msgpack"
+# Memory per sort for the scan's dbt build only (Postgres defaults to 4 MB, which spills the sorts
+# of all landed prices to a slow disk). Per sort and per worker, on up to 4 threads: raise it with
+# care on a small machine. libpq reads PGOPTIONS; dbt-postgres has no setting for it.
+BUILD_PGOPTIONS = "-c work_mem=32MB"
 _env_lock = threading.Lock()
 
 
@@ -113,7 +117,7 @@ def build(
     if not runtime.dbt_data_tests:
         args += ["--exclude-resource-type", "test", "--exclude-resource-type", "unit_test"]
     target = new_target_path(runtime.dbt_parse_dir or runtime.work_dir)
-    with clock_env(runtime.clock.now()):
+    with clock_env(runtime.clock.now(), PGOPTIONS=BUILD_PGOPTIONS):
         invocation = dbt.cli(args, context=context, target_path=target)
     yield from invocation.stream()
     finish_target_path(target)
@@ -146,20 +150,23 @@ def source_freshness(dbt: DbtCliResource, runtime: Runtime) -> list[SourceFreshn
 
 
 @contextmanager
-def clock_env(as_of: datetime) -> Iterator[None]:
-    """Expose the clock instant to dbt as `FS_AS_OF` (read by the `as_of()` macro) while a dbt
-    process is started. An env var, not `--vars`: changing vars forces dbt to re-parse the whole
-    project, and the macro reads it only at execution so the parse never depends on it."""
+def clock_env(as_of: datetime, **extra: str) -> Iterator[None]:
+    """Expose the clock instant to dbt as `FS_AS_OF` (read by the `as_of()` macro), and any `extra`
+    variables, while a dbt process is started. An env var, not `--vars`: changing vars forces dbt
+    to re-parse the whole project, and the macro reads it only at execution so the parse never
+    depends on it."""
+    wanted = {AS_OF_ENV: as_of.isoformat(), **extra}
     with _env_lock:
-        before = os.environ.get(AS_OF_ENV)
-        os.environ[AS_OF_ENV] = as_of.isoformat()
+        before = {name: os.environ.get(name) for name in wanted}
+        os.environ.update(wanted)
         try:
             yield
         finally:
-            if before is None:
-                os.environ.pop(AS_OF_ENV, None)
-            else:
-                os.environ[AS_OF_ENV] = before
+            for name, value in before.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
 
 
 def new_target_path(work_dir: Path) -> Path:
